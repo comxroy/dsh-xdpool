@@ -1,6 +1,52 @@
 # Changelog
 本项目的所有重要变更都会记录在此文件。
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## 定制版（基于 3.0.7）— 目录刷新、签到立即执行、思考档位
+
+本仓库是个人 fork，改动范围限定在已登录的七个渠道（CodeArts、LobsterAI、Qoder 国际版、
+TRAE、Loomy、Raccoon、豆包）。差异说明与重新应用步骤见 [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)。
+
+### 模型目录：刷新真的刷到 pack，失败不再假装成功
+
+「重新获取模型」原来打的是本插件自己的 `/models/refresh`，它只刷 WorkBuddy 的 cn / global
+两个目录；CodeArts、LobsterAI、Raccoon、TRAE、Loomy 的目录缓存活在 `vendor/channel-pack`
+的适配器实例里，跟这条路由毫无关系 —— 所以点了等于没点，界面还照样弹「已重新读取」。
+
+新增 pack RPC `model.refreshCatalog`（清适配器冷却 + 一次性强制重拉），按钮改走这条路径并
+**读回真实结果**：拿到多少条就报多少条，拉失败就把原因原样显示。同时修掉三处让失败隐形的
+地方：`LobsteraiAuth.fetchModels` 的 `if (!response.ok) return []` 与 `catch { return [] }`
+现在会记下 `lastModelsError`；`remoteModelsStale` 里 `Number(process.env.X ?? "")` 在变量
+未设置时等于 0 导致 TTL 恒为 0 的 bug 也一并修了。
+
+LobsterAI 账号被服务端临时限制时，界面现在会直说「HTTP 403：code=40302 账号暂时无法使用
+相关服务，预计 … 恢复」，而不是什么都不说。
+
+### 积分自动化：「立即执行」终于跑的是领取，不是 WorkBuddy 调度器
+
+那个按钮接的是 `WorkBuddyScheduler`，它只有 checkin / report / tasks / streak / travel /
+compensation 六个作业，里面没有 CodeArts。真正遍历所有渠道调 `credits.claimAll` 的是
+channel-pack 的 `createAutoCheckin`。
+
+给 `createAutoCheckin` 加 `runNow()`（不看「今天已跑过」的早退闸，复用同一个 inflight 防
+并发点击），`usage.autoCheckin` 增加 `force: true` 分支；账号池页的开关与「立即执行」改读写
+pack 的这套接口，并把这一家渠道的结果和「上一轮」摘要显示出来 —— 今天已领 / 无签到接口 /
+出错，三种「跑了但没领到」都有话说。pack 不可用时仍退回原调度器，行为与改动前一致。
+
+### 思考档位：Raccoon 补到官方六档，CodeArts 只做两档语义
+
+Raccoon 官方客户端的档位是 `off` + `level_1..level_5`，而且**每个模型能力不同**（来自
+`model_catalog` 的 `params.raccoon_thinking`：`display_levels` / `default_level` /
+`can_disable`）。上游只写死 on / off 两档。现在按模型能力裁剪档位，`can_disable === true`
+才出现「关闭」，档位走**顶层** `raccoon_thinking_level`（实测放 `extra_body` 里合法值非法值
+都被服务端拒掉）。
+
+CodeArts 则相反：网关只认顶层 `thinking: { type: 'disabled' | 'enabled' }` 两态，其余强度
+字段（`thinking.effort/level/budget_tokens`、`reasoning.effort`、`reasoning_effort`、
+`thinking_level`、`enable_thinking` 等）全部被静默忽略 —— 合法值与非法值结果无差异，对照组
+`unknown_field` 也返回 200。所以**没有**编多档，只把两档的名字写清楚：「开启（默认深度）」
+与「关闭（不思考）」，并补上说明。
+
 ## 3.0.7 — UI 错位修复、一键更新真正生效、代际守卫
 
 ### UI 错位：账号卡回到正确的列

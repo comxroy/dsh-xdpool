@@ -1,0 +1,229 @@
+# 本 fork 的定制点（与上游 XDTrees/dsh-xdpool 的差异）
+
+本仓库是 [XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool) 的 fork。
+上游在 `upstream` remote，本 fork 在 `origin`。
+
+维护方式：**每次上游发版后合并 `upstream/main`**，然后重跑本文件末尾列出的补丁脚本
+（它们幂等：已打过就打印 `already patched` 并退出）。
+
+改动范围严格限定在**已登录的七个渠道**（CodeArts、LobsterAI、Qoder 国际版、TRAE、Loomy、
+Raccoon、豆包）内 —— 其中真正被改适配器行为的只有 CodeArts / LobsterAI / Raccoon 三家，
+另外两处（目录刷新 RPC、自动签到立即执行）是**所有渠道共用**的基础设施，不是给某个渠道
+单独开后门。
+
+---
+
+## 一、模型目录刷不新（以 LobsterAI 的 `qwen-4-max` 为例）
+
+### 症状
+
+LobsterAI 官方客户端里已经有 `qwen-4-max`，插件里看不到；点「重新获取模型」，界面弹出
+「模型列表已重新读取」，但清单一个都没变。
+
+### 三层原因（都修了）
+
+1. **那条路由刷不到 pack**：`POST /plugins/dsh-xdpool/models/refresh` 走的是本插件自己的
+   `seedCatalog()`，它只处理 `cn` / `global` 两个 WorkBuddy 区域。而 CodeArts / LobsterAI /
+   Raccoon / TRAE / Loomy 的模型目录缓存活在 `vendor/channel-pack` 的各适配器实例里
+   （`remoteModels`），跟这条路由完全没关系。
+2. **失败被静默吞掉**：`LobsteraiAuth.fetchModels()` 里 `if (!response.ok) return []` 与
+   `catch { return [] }`；上游 `ensureRemoteModels()` 见到空数组就当作「这次没拿到，保留旧缓存」。
+   于是 **HTTP 403 + 40302「账号暂时无法使用相关服务」** 在界面上表现为「什么都没发生」。
+3. **TTL 从没生效**：`remoteModelsStale()` 里 `Number(process.env.X ?? "")` 在变量未设置时
+   等于 `Number("") === 0`，于是 TTL = 0，每次调用都判「已过期」——上游注释承诺的 10 分钟
+   缓存实际上不存在，真正在控频的是 `RemoteCatalogGate` 的 30 秒冷却。
+
+### 改法
+
+- `tools/patch-pack-catalog-refresh.mjs`
+  - 新增一次性强制刷新标记 `FORCED_CATALOG_REFRESH`（`WeakSet`）。删 `REMOTE_CATALOG_STAMP`
+    没用 —— stamp 缺失时那个函数只会补一个新 stamp 再 `return false`。
+  - 新增 `describeLobsteraiModelsFailure(response)`，把 `HTTP <status>`、`code=`、
+    `message`、`data.accountAccess.restrictedUntil` 拼成一句人话。
+  - `LobsteriAuth` 加 `lastModelsError` 字段；三处 `return []` 各自记下原因。
+  - 新增 RPC `model.refreshCatalog`：剥掉两层 Proxy（`withDeadModelPruning` /
+    `withContextBudgets`，两者都不转发 `RAW_ADAPTER`）→ 清 `catalogGate` 冷却 → 置强制
+    刷新标记 → 调 `ensureRemoteModels()` 或 `loadModels()` → 回真实条目数与失败原因。
+- `tools/patch-pack-catalog-ttl.mjs`：环境变量为空时按「未设置」处理。
+- `src/client/ChannelPoolSection.tsx`　`refreshChannelModels()`：先打 pack 的
+  `model.refreshCatalog`，**读响应**、报真实条数 / 真实失败原因；只有当该渠道压根没有
+  pack 适配器（豆包 / Marvis）时才退回插件自己的路由，且这次会看 `response.ok` 与 body。
+
+### 结果
+
+LobsterAI 账号被服务端临时限制时，界面现在会直说：
+`lobsterai 的模型没能更新：HTTP 403：code=40302 账号暂时无法使用相关服务，预计
+2026-11-26 23:03:34 (UTC+08:00) 恢复…` —— 而不是假装刷新成功。
+
+---
+
+## 二、CodeArts「积分自动化 → 立即执行」没反应
+
+### 症状
+
+点「立即执行」，界面转一圈，CodeArts 的每日签到一次都没发生；只能回客户端手工签。
+
+### 原因
+
+那个按钮接的是 **WorkBuddy 的调度器**（`runAutomationJob` → `POOL_AUTOMATION_RUN_PATH` →
+`WorkBuddyScheduler`），它只有 `checkin / report / tasks / streak / travel / compensation`
+六个作业，**里面根本没有 CodeArts**。真正遍历所有渠道调 `credits.claimAll` 的是 channel-pack
+的 `createAutoCheckin` —— 两套东西同名不同物。
+
+`createAutoCheckin` 本身还有一道闸：`runIfDue()` 里「今天已跑过就直接 return」，
+所以「立即执行」需要能绕过它。
+
+### 改法
+
+- `tools/patch-pack-checkin-run-now.mjs`：给 `createAutoCheckin` 加 `runNow()`
+  （不看 `enabled`、不看 `lastDate`，但复用同一个 `inflight` 防并发点击），并在
+  `usage.autoCheckin` 处理器最前面加 `force === true` 分支，返回跑完后的 `state()`。
+- `src/client/ChannelPoolSection.tsx`：
+  - 「积分自动化」开关读写 pack 的 `usage.autoCheckin`（原来是 WorkBuddy 的
+    `automation.enabled`）；
+  - 「立即执行」调 `usage.autoCheckin { force: true }`，并把**这一家渠道**的结果
+    （`state.channels` 里 `provider` 匹配的那条）显示出来；
+  - `.policy-hint` 显示 `上一轮（今天）：…`，让「今天已领 / 无签到接口 / 出错」三种
+    「跑了但没领到」的原因可以直接看见；
+  - pack 不可用（被兄弟插件持有 / 尚未挂载）时退回原来的 WorkBuddy 调度器，行为与改动前一致。
+
+---
+
+## 三、思考等级：Raccoon 补到官方六档，CodeArts 只能两态
+
+### Raccoon
+
+官方客户端（`商汤小浣熊` 的 `app.asar` → `/build/shared/client/raccoon-thinking.js`）里档位是
+
+```js
+raccoonThinkingLevels = ['off', 'level_1', 'level_2', 'level_3', 'level_4', 'level_5']
+```
+
+而且**每个模型的能力不同**（`GET /api/web/llm/v2/model_catalog` 每个模型的
+`params.raccoon_thinking`）：
+
+| 模型 | display_levels | default | can_disable |
+| --- | --- | --- | --- |
+| `sn-sensenova-6-8-flash` | 1,2,3,4,5 | level_1 | false |
+| `sn-sensenova-6-8-flash-lite` | 1,2,4,5 | off | true |
+| `sn-qwen4-max` | 1,3,5 | off | true |
+| `sn-glm-5-3` / `sn-kimi-k3-1-pro` / `sn-glm-5-3-flash` | 1,3,5 | level_1 | false |
+| `sn-deepseek-v4-1-flash-1017` | 1,3,5 | off | true |
+
+上游 pack 里写死只有 `on` / `off` 两档，且从不读这个能力对象。
+
+**字段真伪是实测出来的**（用「非法值是否被点名拒绝」判定）：
+
+- 顶层 `raccoon_thinking_level: 'level_3'` → 200；传 `'zzz_bogus'` → **400**
+  `{"code":100002,"message":"param raccoon_thinking_level invalid"}` ⇒ 真参数。
+- `extra_body.raccoon_thinking_level` / `extra_body.thinking.level` /
+  `top.thinking.level` / `top.reasoning_effort` / `_meta.raccoon_thinking_level` 等
+  一律合法值非法值都 200 ⇒ 全是假字段。
+
+改法（`tools/patch-pack-raccoon-thinking-levels.mjs`）：
+
+- 档位表扩为 `off + level_1..level_5`，中文名「极简 / 较低 / 中等 / 较高 / 最高」。
+- `normalizeRemoteModel()` 把 `params.raccoon_thinking` 带出来（`thinking` 字段），
+  `fallbackToRemote2()` 也透传。
+- `raccoonReasoningInfo(capability)` 按模型能力裁剪：`can_disable === true` 才出现 `off`，
+  `display_levels` 有哪几档就只显示哪几档；`default_level` 不在列表里时抬到第一档
+  （否则 DSH 会抛 `UNSUPPORTED_REASONING_EFFORT`）。
+- `stream` 里发顶层 `raccoon_thinking_level`（`off` 不占这个字段，仍由
+  `extra_body.thinking.type = disabled` 表达）。
+
+### CodeArts
+
+**服务端只认顶层 `thinking: { type: 'disabled' | 'enabled' }` 两态**，这是反复实测的结论：
+
+- baseline `reasoning_tokens=111`；`thinking.type=disabled` → `0`（真的关掉）；
+  `thinking.type=enabled` → `92`。
+- 其余候选字段全部被**静默忽略**（合法值与非法值结果无差异，对照组
+  `unknown_field: "zzz_bogus"` 也返回 200，说明这个网关对未知字段一律放行）：
+  `thinking.effort` / `thinking.level` / `thinking.budget_tokens` / `reasoning.effort` /
+  `reasoning.max_tokens` / 顶层 `effort` / `reasoning_effort` / `thinking_level` /
+  `extra_body.thinking.level` / `enable_thinking` / `chat_template_kwargs.thinking` /
+  `thinking_budget` / `thinking.content`。
+
+所以**没有**给 CodeArts 编多档（那会是假的）。只做了语义化标签
+（`tools/patch-pack-codearts-effort-labels.mjs`）：
+
+- `on` → 「开启（默认深度）」，说明「服务端默认就开启深度思考，与不传该字段等价」；
+- `off` → 「关闭（不思考）」，说明「不发送 thinking 字段，服务端就不会产生思考 token」。
+
+> 踩坑记录：CodeArts 同账号**并发会话上限 3 个**，密集请求会返回
+> `TM.00001041 并发会话数已达上限(3个)`。测字段时必须串行 + 间隔 ≥15 秒，
+> 否则会把「并发拒绝」误读成「字段非法」。
+
+---
+
+## 四、改完怎么重新应用 / 怎么发版
+
+### 补丁标记
+
+五个补丁各自在 `vendor/channel-pack/pack.js` 里留一个标记。部署脚本会先检查这五个标记
+全在，缺任何一个就拒绝安装（否则等于把上游原版装回去，界面上看不出来）：
+
+| 标记 | 补丁脚本 | 做什么 |
+| --- | --- | --- |
+| `[xdpool-local] RACCOON_THINKING_LEVELS` | `patch-pack-raccoon-thinking-levels.mjs` | Raccoon 逐模型六档 |
+| `[xdpool-local] CODEARTS_EFFORT_LABELS` | `patch-pack-codearts-effort-labels.mjs` | CodeArts 两档的语义化标签 |
+| `[xdpool-local] CATALOG_REFRESH_RPC` | `patch-pack-catalog-refresh.mjs` | `model.refreshCatalog` RPC + 失败原因 |
+| `[xdpool-local] AUTO_CHECKIN_RUN_NOW` | `patch-pack-checkin-run-now.mjs` | `runNow()` + `force` 分支 |
+| `[xdpool-local] CATALOG_TTL_EMPTY_ENV` | `patch-pack-catalog-ttl.mjs` | 空环境变量不再让 TTL 变 0 |
+
+### 五步命令
+
+```powershell
+# 1. 重放 pack 补丁（幂等）
+node tools/patch-pack-raccoon-thinking-levels.mjs
+node tools/patch-pack-codearts-effort-labels.mjs
+node tools/patch-pack-catalog-ttl.mjs
+node tools/patch-pack-catalog-refresh.mjs
+node tools/patch-pack-checkin-run-now.mjs
+
+# 2. 自检（51 项，覆盖上面每个补丁的行为）
+node tools/smoke-pack-patches.mjs
+
+# 3. 构建（仓库路径不能含中文，否则 rolldown-plugin-dts 写临时目录失败）
+$env:TEMP="D:\xdpool-fork\.tmpbuild"; $env:TMP="D:\xdpool-fork\.tmpbuild"
+node node_modules\tsdown\dist\run.mjs
+
+# 4. 部署到当前 profile（先断言五个补丁标记都在，再把旧产物备份走）
+node tools/deploy-to-profile.mjs
+
+# 5. 重启 DSH（后端 pack 补丁要重启才生效；前端 bundle 刷新页面即可）
+```
+
+### 关于「一键更新」
+
+定制版**不能**点设置面板里的「立即更新」：那一步从 npm 拉 `dsh-xdpool` 的发布版覆盖
+profile，装上去的是上游原版，本仓库的定制会被整片抹掉。
+
+为此加了一道界面守卫（`POOL_FORK` 常量，见 `src/version.ts`）：
+
+- `src/client/UpdatePanel.tsx`：上游有新版本时不再显示「立即更新」按钮，改成说明
+  「这是定制版，跟上上游要用 `git merge upstream/main`」，并列出合并命令。
+
+后端 `updateToLatest()` **保持与上游一致**，没有额外加拦截。理由：没有入口的接口不该为一处
+UI 决策去改后端 —— 而且这样 `lib/index.js` 与 `lib/bin.js` 能与上游发布产物逐字节一致，
+合并上游时 `lib/` 里只有前端 bundle 那一个文件有 diff，真正的业务改动一眼可见
+（真要有人直接打那个接口，`pre-update-backup.ts` 仍会先把账号与设置备份一份）。
+
+`tests/fork-guard.test.ts` 守着「定制分支必须排在原版分支之前」和「文档里五个补丁标记都在」。
+
+### 依赖版本
+
+`tsdown` / `rolldown` / `rolldown-plugin-dts` **必须按 `pnpm-lock.yaml` 的版本装**
+（`tsdown@0.23.0` / `rolldown@1.2.7` / `rolldown-plugin-dts@0.28.5`）。
+装成 npm 上的最新版时产物会出现纯格式漂移（`//#region` 注释消失、import 顺序变化），
+`lib/` 的 diff 会膨胀到 400+ 行，看不出真正的业务改动。
+
+`pnpm install` 在本仓库走不通（lockfile 里 `^0.1.5-rc.2` 被解析成 `>=0.1.5 <0.2.0-0`，
+而 npm 上 `@deepseek-ai/*` 只有 `0.1.x-rc.N` 预发布版），用：
+
+```powershell
+$env:HTTP_PROXY="http://127.0.0.1:10809"; $env:HTTPS_PROXY="http://127.0.0.1:10809"
+npm install --legacy-peer-deps --ignore-scripts --registry=https://registry.npmjs.org
+```
+
+装完**删掉 `package-lock.json`**（本项目用 pnpm，不提交 npm 的 lockfile）。

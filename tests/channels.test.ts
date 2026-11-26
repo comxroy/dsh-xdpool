@@ -110,6 +110,10 @@ describe('channel route contract', () => {
       'credits.status',
       'login.poll',
       'model.list',
+      // Force one channel's catalogue to be re-read from the vendor. Added because the
+      // upstream `models/refresh` route only re-seeds OUR aggregate catalogue (cn/global),
+      // which never touches the pack's own adapters — the reason 「重新获取模型」 did nothing.
+      'model.refreshCatalog',
       'model.setAllDisabled',
       'model.setContextBudget',
       'model.setDisabled',

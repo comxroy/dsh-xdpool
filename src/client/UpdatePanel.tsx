@@ -22,6 +22,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { POOL_UPDATE_CHECK_PATH, POOL_UPDATE_INSTALL_PATH } from '../status-paths.ts'
 import { compareVersions } from '../update-check.ts'
+import { POOL_FORK } from '../version.ts'
 import type { XdPoolSettingsKey } from './locales.ts'
 
 type Translate = (key: XdPoolSettingsKey, params?: Record<string, unknown>) => string
@@ -305,10 +306,49 @@ export function UpdatePanel({ t, clientVersion, onStatus, onClose }: {
     </>)
   }
 
-  /* ---------- 有新版本 ---------- */
+  /* ---------- 有新版本（定制版：不提供一键更新） ---------- */
   if (newer && latest !== undefined) {
     const notes = status.notes ?? []
     const visible = allNotes ? notes : notes.slice(0, 4)
+    // 定制版不能点「立即更新」：那一步是从 npm 拉上游包覆盖 profile，会把本 fork 的补丁整片抹掉。
+    // 上游有新版本时要说的是「有新东西可以合」，而不是给一个会毁掉定制的按钮。
+    if (POOL_FORK.length > 0) {
+      return stack(<>
+        <Banner tone="warn" icon={<Icon d={ICON_ALERT} />} title={`上游有新版 v${latest}`}>
+          这是定制版（v{shownVersion ?? '—'}，基于上游 {status.current ?? '—'}）。
+          直接点一键更新会用上游原版覆盖本地的定制改动。
+        </Banner>
+
+        {notes.length === 0 ? null : (
+          <div className="stack" style={{ gap: 6 }}>
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--faint)' }}>{status.notesTitle ?? '上游更新内容'}</span>
+            <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4,
+              fontSize: 'var(--fs-sm)', lineHeight: 1.55, color: 'var(--text)',
+              maxHeight: allNotes ? 220 : undefined, overflowY: allNotes ? 'auto' : undefined }}>
+              {visible.map((note, index) => <li key={`${String(index)}-${note.slice(0, 12)}`}>{note}</li>)}
+            </ul>
+            {notes.length <= 4 ? null : (
+              <button type="button" className="tiny" style={{ alignSelf: 'flex-start' }}
+                onClick={() => { setAllNotes(!allNotes) }}>
+                {allNotes ? '收起' : `展开全部 ${String(notes.length)} 条`}
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="stack" style={{ gap: 4, fontSize: 'var(--fs-sm)', lineHeight: 1.6, color: 'var(--text)' }}>
+          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--faint)' }}>合并上游的做法</span>
+          <code style={{ fontSize: 'var(--fs-xs)', color: 'var(--muted)', whiteSpace: 'pre-wrap' }}>
+            {'git fetch upstream\ngit merge upstream/main\n# 再重放 tools/patch-pack-*.mjs'}
+          </code>
+        </div>
+
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <a className="tiny" href={RELEASES_PAGE} target="_blank" rel="noreferrer">上游更新日志</a>
+          <button type="button" className="tiny" onClick={() => { onClose?.() }}>知道了</button>
+        </div>
+      </>)
+    }
     return stack(<>
       <Banner tone="ok" icon={<Icon d={ICON_DOWN} />} title={`发现新版本 v${latest}`}>
         当前 v{shownVersion ?? '—'}{published === undefined ? '' : ` · 发布于 ${published}`}

@@ -31253,9 +31253,33 @@ var REMOTE_CATALOG_COOLDOWN_MS = 3e4;
 // a bad way to learn what a model costs. Ten minutes, overridable for testing.
 var REMOTE_CATALOG_TTL_MS = 6e5;
 var REMOTE_CATALOG_STAMP = new WeakMap();
+/**
+ * 下一次 `remoteModelsStale()` 必须回答「过期」的 owner 集合。
+ *
+ * [xdpool-local] CATALOG_REFRESH_RPC
+ *
+ * 只用于用户**显式**点「重新获取模型」：平时靠 TTL（10 分钟）与冷却窗口
+ * （30 秒）控频就够了，但那两样都只在「上次没成功」时放行，成功之后要等
+ * 满 TTL。用户点按钮的意思是「现在就去问一次」，不能等。
+ *
+ * 为什么不能直接删 `REMOTE_CATALOG_STAMP` 里的记录：`remoteModelsStale()`
+ * 见 stamp 缺失时**只会补一个新的 stamp 然后返回 false**（那是它记录「何时
+ * 开始计 TTL」的正常路径），删了反而更不会重拉。
+ */
+var FORCED_CATALOG_REFRESH = new WeakSet();
+function forceRemoteModelsStale(owner) {
+  FORCED_CATALOG_REFRESH.add(owner);
+}
 function remoteModelsStale(owner) {
+  if (FORCED_CATALOG_REFRESH.delete(owner)) return true;
   if (owner.remoteModels === void 0) return true;
-  var override = Number(process.env.DSH_XDPOOL_CATALOG_TTL_MS ?? "");
+  // [xdpool-local] CATALOG_TTL_EMPTY_ENV
+  // 先判空串再转数字：`Number("")` 是 0，而 `Number.isFinite(0)` 为真，所以原来
+  // 的写法在变量**未设置**时把 TTL 变成了 0 —— 每次调用都判「过期」，注释里
+  // 写的十分钟从未生效（真正在控频的是 `RemoteCatalogGate` 的 30 秒冷却）。
+  // 空串/纯空白按「未设置」处理；显式写 0 仍然有效，测试里可以靠它关掉缓存。
+  var rawTtl = process.env.DSH_XDPOOL_CATALOG_TTL_MS ?? "";
+  var override = rawTtl.trim().length === 0 ? Number.NaN : Number(rawTtl);
   var ttl = Number.isFinite(override) && override >= 0 ? override : REMOTE_CATALOG_TTL_MS;
   var now = Date.now();
   var stamp = REMOTE_CATALOG_STAMP.get(owner);
@@ -33450,10 +33474,19 @@ var CodeArtsAdapter = class extends LlmAdapter {
       defaultMaxTokens: CODEARTS_MAX_OUTPUT_TOKENS
     };
     if (contextWindow !== void 0) resolved.context = { contextWindow };
+    // [xdpool-local] CODEARTS_EFFORT_LABELS —— 本网关只认 thinking.type 两态，见 tools/patch-pack-codearts-effort-labels.mjs
     resolved.reasoning = {
       efforts: [
-        { id: ReasoningEffortId("on"), name: "\u5F00\u542F" },
-        { id: ReasoningEffortId("off"), name: "\u5173\u95ED" }
+        {
+          id: ReasoningEffortId("on"),
+          name: "\u5F00\u542F\uFF08\u9ED8\u8BA4\u6DF1\u5EA6\uFF09",
+          description: "\u670D\u52A1\u7AEF\u9ED8\u8BA4\u5C31\u5F00\u542F\u6DF1\u5EA6\u601D\u8003\uFF0C\u4E0E\u4E0D\u4F20\u8BE5\u5B57\u6BB5\u7B49\u4EF7\u3002"
+        },
+        {
+          id: ReasoningEffortId("off"),
+          name: "\u5173\u95ED\uFF08\u4E0D\u601D\u8003\uFF09",
+          description: "\u4E0D\u53D1\u9001 thinking \u5B57\u6BB5\uFF0C\u670D\u52A1\u7AEF\u5C31\u4E0D\u4F1A\u4EA7\u751F\u601D\u8003 token\u3002"
+        }
       ],
       defaultEffort: ReasoningEffortId("on")
     };
@@ -36819,6 +36852,41 @@ function readLobsteraiModelArray(body) {
     if (Array.isArray(nested)) return nested;
   }
   return [];
+}
+/**
+ * 把一次失败的「取模型目录」变成一句人能读的原因。
+ *
+ * [xdpool-local] CATALOG_REFRESH_RPC
+ *
+ * 有道龙虾的账号风控是**带解禁时间**的：
+ * ```json
+ * {"code":40302,"message":"账号暂时无法使用相关服务，预计于 2026-11-26 23:03:34
+ *  (UTC+08:00) 恢复。请通过有道龙虾官方客户端或官网使用服务，勿通过第三方反向
+ *  代理或插件转接、共享本账号的服务额度。",
+ *  "data":{"accountAccess":{"state":"TEMP_RESTRICTED","restrictedUntil":"…"}}}
+ * ```
+ * 这句话必须原样告诉用户 —— 否则「模型列表更新不了」看起来像插件坏了，
+ * 他会一直点重试。
+ */
+async function describeLobsteraiModelsFailure(response) {
+  const status = `HTTP ${response.status}`;
+  let detail = "";
+  try {
+    const body = await response.json();
+    if (body !== null && typeof body === "object") {
+      const parts = [];
+      if (body.code !== void 0) parts.push(`code=${String(body.code)}`);
+      if (typeof body.message === "string" && body.message.length > 0) parts.push(body.message);
+      const access = body.data !== null && typeof body.data === "object" ? body.data.accountAccess : void 0;
+      if (access !== null && typeof access === "object" && typeof access.restrictedUntil === "string" && access.restrictedUntil.length > 0) {
+        parts.push(`（服务端记录的受限截止：${access.restrictedUntil}）`);
+      }
+      detail = parts.join(" ");
+    }
+  } catch {
+    // 非 JSON（网关错误页 / 空 body）时只有状态码可报。
+  }
+  return detail.length > 0 ? `${status} ${detail}` : status;
 }
 function parseLobsteraiModels(body) {
   const raw = readLobsteraiModelArray(body);
@@ -43381,15 +43449,60 @@ function raccoonHeaders(credential, opts = {}) {
 // vendor/channel-pack/src/raccoon-product.ts
 var RACCOON_EFFORT_ON = "on";
 var RACCOON_EFFORT_OFF = "off";
+// [xdpool-local] RACCOON_THINKING_LEVELS
+//
+// 客户端（"Raccoon Work" 1.0.35 的 `raccoon-thinking.js`）的档位是
+// `['off', 'level_1' … 'level_5']`，且**逐模型**能力不同：每个模型在
+// `model_catalog` 里自带 `params.raccoon_thinking.display_levels`。这里放一份
+// 全档兜底表，真正展示哪些档由 `raccoonReasoningInfo()` 按模型能力裁。
+var RACCOON_LEVEL_EFFORTS = Object.freeze([
+  "level_1",
+  "level_2",
+  "level_3",
+  "level_4",
+  "level_5"
+]);
 var RACCOON_EFFORT_NAMES = Object.freeze({
-  [RACCOON_EFFORT_ON]: "\u5F00\u542F",
-  [RACCOON_EFFORT_OFF]: "\u5173\u95ED"
+  [RACCOON_EFFORT_ON]: "开启",
+  [RACCOON_EFFORT_OFF]: "关闭",
+  "level_1": "极简",
+  "level_2": "较低",
+  "level_3": "中等",
+  "level_4": "较高",
+  "level_5": "最高"
 });
 var RACCOON_REASONING_EFFORTS = Object.freeze([
-  RACCOON_EFFORT_ON,
-  RACCOON_EFFORT_OFF
+  RACCOON_EFFORT_OFF,
+  ...RACCOON_LEVEL_EFFORTS
 ]);
-var RACCOON_DEFAULT_EFFORT = RACCOON_EFFORT_ON;
+var RACCOON_DEFAULT_EFFORT = "level_1";
+/**
+ * 一份 `params.raccoon_thinking` 能力对象 → 该模型真正能选的档位。
+ *
+ * 空数组表示"这个模型没声明能力"，调用方退回全档兜底表。
+ * `can_disable` 为 true 时服务端明确允许 `off`，否则最低档就是 `level_1`
+ *（客户端 `deriveRaccoonThinking` 同款规则：不允许关闭时 off 会被抬到 level_1）。
+ */
+function raccoonDeclaredEfforts(capability) {
+  if (capability === void 0 || capability === null || typeof capability !== "object") return [];
+  if (capability.supported === false) return [];
+  const levels = Array.isArray(capability.display_levels) ? capability.display_levels : [];
+  const values = [];
+  for (const item of levels) {
+    if (item === null || typeof item !== "object") continue;
+    const value = typeof item.value === "string" ? item.value : "";
+    if (RACCOON_LEVEL_EFFORTS.includes(value) && !values.includes(value)) values.push(value);
+  }
+  if (values.length === 0) return [];
+  return capability.can_disable === true ? [RACCOON_EFFORT_OFF, ...values] : values;
+}
+/** 能力对象声明的默认档；没声明时用 level_1。 */
+function raccoonDeclaredDefault(capability) {
+  if (capability !== void 0 && capability !== null && typeof capability === "object" && typeof capability.default_level === "string") {
+    return capability.default_level;
+  }
+  return RACCOON_DEFAULT_EFFORT;
+}
 var RACCOON_FALLBACK_MODELS = [
   {
     id: "sn-sensenova-6-8-flash",
@@ -43477,12 +43590,31 @@ function raccoonThinkingExtraBody(effort) {
   const type = effort === RACCOON_EFFORT_OFF ? "disabled" : "enabled";
   return { thinking: { type } };
 }
-function raccoonReasoningInfo() {
-  const efforts = RACCOON_REASONING_EFFORTS.map((id) => ({
+/**
+ * 档位 → 请求体**顶层**的 `raccoon_thinking_level`。
+ *
+ * `off` 不占这个字段：关闭由 `extra_body.thinking.type = "disabled"` 表达，
+ * 服务端对"关闭 + 一个 level"的组合没有定义，多发反而可能被拒。
+ */
+function raccoonThinkingLevelField(effort) {
+  if (effort === void 0 || effort.length === 0) return void 0;
+  return RACCOON_LEVEL_EFFORTS.includes(effort) ? { raccoon_thinking_level: effort } : void 0;
+}
+/**
+ * 可选档位：优先按该模型的目录能力，没有能力信息时退回全档表。
+ *
+ * `defaultEffort` 必须落在 `efforts` 内 —— DSH 会直接拿它发请求，给一个不
+ * 存在的档位会抛 `UNSUPPORTED_REASONING_EFFORT`。
+ */
+function raccoonReasoningInfo(capability) {
+  const declared = raccoonDeclaredEfforts(capability);
+  const selected = declared.length > 0 ? declared : RACCOON_REASONING_EFFORTS;
+  const efforts = selected.map((id) => ({
     id: ReasoningEffortId8(id),
     name: RACCOON_EFFORT_NAMES[id] ?? id
   }));
-  const defaultEffort = RACCOON_REASONING_EFFORTS.includes(RACCOON_DEFAULT_EFFORT) ? ReasoningEffortId8(RACCOON_DEFAULT_EFFORT) : ReasoningEffortId8(RACCOON_REASONING_EFFORTS[0] ?? RACCOON_EFFORT_ON);
+  const preferred = raccoonDeclaredDefault(capability);
+  const defaultEffort = selected.includes(preferred) ? ReasoningEffortId8(preferred) : ReasoningEffortId8(selected[0] ?? RACCOON_DEFAULT_EFFORT);
   return { efforts, defaultEffort };
 }
 function positiveMaxTokens2(value) {
@@ -43495,7 +43627,10 @@ function fallbackToRemote2(model) {
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,
     // 兜底表**声明**图片能力（它有该字段）；与 loomy 不同（那边兜底表没有该信息）。
-    supportsImage: model.supportsImage
+    supportsImage: model.supportsImage,
+    // [xdpool-local] RACCOON_THINKING_LEVELS 兜底表不声明思考能力（离线写死的清单没法跟着服务端变），
+    // 保持 undefined，让 resolveModel 退回全档表。
+    ...model.thinking !== void 0 ? { thinking: model.thinking } : {}
   };
 }
 var RaccoonAdapter = class extends LlmAdapter8 {
@@ -43591,7 +43726,8 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     }
     const maxTokens = positiveMaxTokens2(entry?.maxTokens ?? fallback?.maxTokens);
     if (maxTokens !== void 0) resolved.defaultMaxTokens = maxTokens;
-    resolved.reasoning = raccoonReasoningInfo();
+    // [xdpool-local] RACCOON_THINKING_LEVELS 逐模型档位：目录声明了什么就给什么，没声明才退回全档表。
+    resolved.reasoning = raccoonReasoningInfo(entry?.thinking ?? fallback?.thinking);
     return resolved;
   }
   /**
@@ -43644,6 +43780,10 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     const messages = serializeMessages4(options.messages, imageUrls);
     const wireMessages = options.system !== void 0 && options.system.length > 0 ? [{ role: "system", content: options.system }, ...messages] : messages;
     const thinking = raccoonThinkingExtraBody(options.reasoningEffort);
+    // [xdpool-local] RACCOON_THINKING_LEVELS 档位走**顶层** `raccoon_thinking_level`（实测：合法值 200、
+    // 非法值 400 "param raccoon_thinking_level invalid"；放 extra_body 里则
+    // 合法非法都被拒，位置不对）。
+    const thinkingLevel = raccoonThinkingLevelField(options.reasoningEffort);
     const buildBody = () => JSON.stringify({
       model: options.model,
       messages: wireMessages,
@@ -43663,9 +43803,11 @@ var RaccoonAdapter = class extends LlmAdapter8 {
           }
         }))
       } : {},
-      // 思考档位（开 / 关）。⚠️ **必须在 `extra_body` 内** —— 实测放顶层会被忽略
+      // 思考开关（开 / 关）。⚠️ **必须在 `extra_body` 内** —— 实测放顶层会被忽略
       //（连非法值都不报错）。不传档位时不发该字段，保持服务端默认（= 开）。
-      ...thinking !== void 0 ? { extra_body: thinking } : {}
+      ...thinking !== void 0 ? { extra_body: thinking } : {},
+      // [xdpool-local] RACCOON_THINKING_LEVELS 思考档位 level_1..level_5：与开关相反，**必须**在顶层。
+      ...thinkingLevel !== void 0 ? thinkingLevel : {}
     });
     const headers = () => ({
       Accept: "text/event-stream",
@@ -45242,6 +45384,17 @@ var LobsteraiAuth = class extends Service3 {
   active = true;
   /** 客户端版本号解析器（带缓存与兜底）。 */
   versionResolver;
+  /**
+   * 上一次取模型目录失败的原文（HTTP 状态 + 服务端的 code/message）。
+   *
+   * [xdpool-local] CATALOG_REFRESH_RPC
+   *
+   * 适配器的 `fetchModels` 契约是「失败返回空数组」，因为上层据此判断
+   * 「这次没拿到，继续用旧目录」。代价是原因彻底消失：账号被风控回
+   * 403/40302 与网络超时在界面上完全一样。原文记在这里，刷新时由
+   * `model.refreshCatalog` 带回界面。
+   */
+  lastModelsError;
   /** 注入的 fetch（测试用）；默认为全局 fetch。 */
   get fetchImpl() {
     return this.options.fetcher ?? fetch;
@@ -45693,9 +45846,14 @@ var LobsteraiAuth = class extends Service3 {
         headers: lobsteraiModelsHeaders(credential, this.product, clientVersion),
         signal: AbortSignal.timeout(LOBSTERAI_REQUEST_TIMEOUT_MS)
       });
-      if (!response.ok) return [];
+      if (!response.ok) {
+        this.lastModelsError = await describeLobsteraiModelsFailure(response);
+        return [];
+      }
+      this.lastModelsError = void 0;
       return parseLobsteraiModels(await response.json());
-    } catch {
+    } catch (error) {
+      this.lastModelsError = `请求失败：${error instanceof Error ? error.message : String(error)}`;
       return [];
     }
   }
@@ -50094,7 +50252,12 @@ function normalizeRemoteModel(entry) {
     // `vision` 的 `sn-deepseek-v4-1-flash` 实测能看图（5/5 读对随机数字），
     // 只认 tags 会让它被 DSH 投影成文本占位符 —— 图片根本发不出去。
     // 证据与取舍见 `raccoon-product.ts` 的 RACCOON_IMAGE_CAPABILITY_OVERRIDES。
-    supportsImage: raccoonSupportsImage(id, tags)
+    supportsImage: raccoonSupportsImage(id, tags),
+    // [xdpool-local] RACCOON_THINKING_LEVELS 思考档位是**逐模型**能力：目录里每个模型自带
+    // `params.raccoon_thinking`（display_levels / default_level / can_disable）。
+    // 以前这里没带出来，适配器只能全局写死 on/off —— 用户看到的"没有档位"
+    // 其实是"只有开关两档"。
+    ...params.raccoon_thinking !== void 0 ? { thinking: params.raccoon_thinking } : {}
   };
 }
 var RaccoonAuth = class extends Service8 {
@@ -60865,8 +61028,36 @@ function createAutoCheckin(deps) {
     inflight = task;
     return task;
   }
+  /**
+   * 立刻跑一轮，无视「今天已经跑过」与「开关是否打开」。
+   *
+   * [xdpool-local] AUTO_CHECKIN_RUN_NOW
+   *
+   * 与 `runIfDue()` 的两点差别：
+   * - 不看 `doc.enabled`：开关关着也能手动跑一轮（这正是用户点「立即执行」的意思）。
+   * - 不看 `doc.lastDate`：今天跑过也照跑，否则一天点第二次之后全是静默空转。
+   *
+   * 但**仍然复用同一个 `inflight`** —— 正在跑的时候再点，拿到的是同一次
+   * run 的结果，不会并发打两次领取（服务端有频率限制，撞上会整批失败）。
+   *
+   * 跑成功会照常写 `lastDate = today()`（见 `performRun()` 结尾），所以手动
+   * 跑过之后当天的定时任务确实不会再跑一遍 —— 这是想要的：今天已经领完了。
+   */
+  function runNow() {
+    if (inflight !== null) return inflight;
+    running2 = true;
+    const task = performRun().catch((error) => {
+      deps.warn?.(`[channel-pack] 手动签到异常: ${String(error)}`);
+    }).finally(() => {
+      running2 = false;
+      inflight = null;
+    });
+    inflight = task;
+    return task;
+  }
   return {
     state,
+    runNow,
     async setEnabled(enabled) {
       doc = { ...doc, enabled };
       await deps.store.save(doc);
@@ -63053,6 +63244,65 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
       // 对话框模型选择器读的同一份数据（会话控制器的 buildModelCatalog）。
       // 这样设置页展示的模型集合与实际可选集合永远一致，不会出现
       // 「设置在某个模型上，选择器里却找不到它」。
+      /**
+       * 显式重拉一个渠道的模型目录。
+       *
+       * [xdpool-local] CATALOG_REFRESH_RPC
+       *
+       * 「重新获取模型」按钮原来只重读 WorkBuddy 的两份目录，对 pack 自己的
+       * 适配器（CodeArts / LobsterAI / Raccoon / TRAE / Loomy …）完全没有
+       * 作用 —— 它们的 `remoteModels` 是按 TTL 缓存的，点一次不会过期。
+       * 这里绕开 TTL：清冷却窗口、置一次性强制标记、**同步等它拉完**，
+       * 再把真实条目数或失败原因回给界面。
+       *
+       * 不清空 `remoteModels`：适配器的约定是「拉失败保留旧目录」，这里
+       * 保留同样的语义 —— 刷新失败时用户至少还能用上一次的模型。
+       */
+      case "model.refreshCatalog": {
+        const req = payload;
+        const provider = typeof req.provider === "string" ? req.provider : "";
+        if (provider.length === 0) {
+          return { ok: false, error: { code: "bad-request", message: "provider 必填" } };
+        }
+        const registered = modelAdapters?.[provider];
+        if (registered === void 0) {
+          return { ok: false, error: { code: "bad-request", message: `${provider} 没有可刷新的模型目录` } };
+        }
+        // 两层 Proxy（withContextBudgets → withDeadModelPruning）都只特判
+        // `RAW_ADAPTER` 之外的方法，且后者不转发该 Symbol，所以要剥两跳。
+        const outer = registered[RAW_ADAPTER] ?? registered;
+        const adapter = outer[RAW_ADAPTER] ?? outer;
+        if (typeof adapter.lastModelsError === "string") adapter.lastModelsError = void 0;
+        if (adapter.catalogGate !== void 0 && typeof adapter.catalogGate.reset === "function") {
+          adapter.catalogGate.reset();
+        }
+        forceRemoteModelsStale(adapter);
+        try {
+          if (typeof adapter.ensureRemoteModels === "function") await adapter.ensureRemoteModels();
+          else if (typeof adapter.loadModels === "function") await adapter.loadModels();
+        } catch (error) {
+          // 适配器自己吞错是常态（按约定返回空目录）；这里兜住意外抛出，
+          // 免得一次刷新把整条 RPC 打 500。
+          ctx.logger?.warn?.(`[channel-pack] 刷新 ${provider} 模型目录失败：${String(error)}`);
+        }
+        const catalog = typeof adapter.listAllModels === "function" ? adapter.listAllModels() : [];
+        const failure = typeof adapter.lastModelsError === "string" && adapter.lastModelsError.length > 0
+          ? adapter.lastModelsError
+          : void 0;
+        try {
+          broadcastCatalogChanged(ctx);
+        } catch {
+          // 广播失败不影响刷新的结论。
+        }
+        return {
+          ok: true,
+          value: {
+            provider,
+            models: catalog.map((model) => ({ id: model.id, name: model.name })),
+            ...failure === void 0 ? {} : { error: failure }
+          }
+        };
+      }
       case "model.list": {
         const req = payload;
         const disabledMap = pool.listDisabledModels(req.provider);
@@ -63723,6 +63973,24 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
        */
       case "usage.autoCheckin": {
         const req = payload;
+        /**
+         * 手动跑一轮（「立即执行」按钮）。
+         *
+         * [xdpool-local] AUTO_CHECKIN_RUN_NOW
+         *
+         * 放在最前面：`force` 与 `enabled`/`dismiss` 是并列的三种意图，
+         * 不叠加。默认路径（不传 force）仍然是原来的「只读 state」语义，
+         * 所以老的调用方行为不变。
+         *
+         * 返回值带上跑完后的 `state()`：其中 `channels` 是逐渠道结果，
+         * `lastResult` 是一句话总结。界面对「0 个渠道领到」必须说原因
+         * （今天已领 / 无签到接口 / 出错），否则用户又会以为没反应。
+         */
+        if (req.force === true) {
+          await autoCheckin.runNow();
+          const value2 = { autoCheckin: autoCheckin.state() };
+          return { ok: true, value: value2 };
+        }
         if (req.dismiss !== void 0) {
           if (typeof req.dismiss !== "boolean") {
             return {

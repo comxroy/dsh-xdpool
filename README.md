@@ -7,6 +7,22 @@
   <a href="https://github.com/XDTrees/dsh-xdpool/stargazers"><img src="https://img.shields.io/github/stars/XDTrees/dsh-xdpool?style=flat-square" alt="GitHub stars"></a>
 </p>
 
+## 这是个人 fork
+
+本仓库 fork 自 [XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)，`origin` 是自己的
+仓库，`upstream` 是原作者。上游发版后合并 `upstream/main`，再重放本仓库 `tools/` 下的补丁脚本
+即可保留定制（脚本幂等）。
+
+三处定制（详见 [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)）：
+
+- **模型目录刷新真的刷到 pack**：新增 `model.refreshCatalog`，并按真实结果报数 / 报错，
+  不再「点了没反应还说已重新读取」。LobsterAI 被服务端临时限制时会直接显示 403 的原因。
+- **积分自动化「立即执行」真的去领**：原来那个按钮跑的是 WorkBuddy 调度器（里面没有
+  CodeArts）。现在走 channel-pack 的 `usage.autoCheckin { force: true }`。
+- **思考档位**：Raccoon 按 `model_catalog` 的逐模型能力补到官方六档（`off` + `level_1..5`，
+  走顶层 `raccoon_thinking_level`）；CodeArts 实测网关只认两态，故只把「开启 / 关闭」的
+  语义写清楚，没有编造多档。
+
 ## 更新公告
 
 **3.0.7** — UI 错位修复、一键更新真正生效、代际守卫不再空转。

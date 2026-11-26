@@ -52,6 +52,7 @@ import {
   providerStatusesFrom,
   setChannelModelContextBudget,
   sortChannelModels,
+  type ChannelAutoCheckin,
   type ChannelBalance,
   type ChannelCreditStatus,
   type ChannelModel,
@@ -1360,6 +1361,26 @@ export function ChannelPoolSection({ t, active, onAddAccount, autoClaim, autoCla
   /** Channels whose model catalogue is being re-read. */
   const [catalogBusy, setCatalogBusy] = useState<ReadonlySet<string>>(new Set())
   /**
+   * pack 的「每日自动签到」状态（`usage.autoCheckin`）。
+   *
+   * ## 为什么这一页要看它
+   *
+   * 这张卡上的「积分自动化」开关，此前读写的其实是 **WorkBuddy 自己的**
+   * `automation.enabled`（见 PoolCard 的 `setAutomationEnabled`），而真正遍历所有渠道、
+   * 逐家调 `credits.claimAll` 的是 pack 的 `createAutoCheckin`。两套东西同名不同物：
+   * 用户打开开关、点「立即执行」，看到的是 WorkBuddy 那六个作业跑了一遍，
+   * CodeArts 的每日签到一次都没被碰过 —— 他只好回客户端手工签。
+   *
+   * 现在开关与「立即执行」都落到 pack 上。它是**全局一个**（pack 的设计，
+   * 见 `createAutoCheckin` 的 state），所以每张卡画的是同一份状态 —— 与原来
+   * 那个也同样是全局的 WorkBuddy 开关相比，至少现在两边说的是同一件事。
+   *
+   * 读不到（pack 未挂载 / 兄弟插件持有）时退回外部传进来的值，不臆造状态。
+   */
+  const [autoCheckin, setAutoCheckin] = useState<ChannelAutoCheckin | undefined>(undefined)
+  const [autoCheckinBusy, setAutoCheckinBusy] = useState(false)
+  const [autoCheckinRunning, setAutoCheckinRunning] = useState(false)
+  /**
    * Whether channels without an account are listed.
    *
    * They are hidden by default: a card for a channel nobody signed into says "– accounts, – 
@@ -1450,19 +1471,63 @@ export function ChannelPoolSection({ t, active, onAddAccount, autoClaim, autoCla
    *
    * Each adapter caches its catalogue for the life of the process, so a vendor that renames a
    * model — or changes its multiplier, which is part of the NAME — only reached the card after
-   * a restart. The host exposes a refresh for exactly that; this is its button.
+   * a restart.
+   *
+   * ## 这里原来是个谎报
+   *
+   * 旧实现只 `POST /plugins/dsh-xdpool/models/refresh`，而且**不看响应**、不看 `ok`、
+   * 不读 body，最后无条件弹「${provider} 的模型列表已重新读取」。可那条路由刷的是
+   * **本插件自己的聚合目录**（`seedCatalog()`，只处理 cn/global 两个 WorkBuddy 区域），
+   * 对 pack 里的 CodeArts / LobsterAI / Raccoon / TRAE / Loomy 适配器**一点作用都没有** ——
+   * 它们各自在自己进程里缓存 `remoteModels`。于是用户点一百次也只能看到同一份清单，
+   * 而界面每次都告诉他"已重新读取"。
+   *
+   * 现在先打 pack 的 `model.refreshCatalog`（本次补丁新增）：它会清掉适配器的目录冷却、
+   * 强制重拉一次，并把真实条目数、以及**失败原因**（例如 LobsterAI 的
+   * `HTTP 403：账号暂时无法使用相关服务，预计 2026-11-26 23:03 恢复`）一起带回来。
+   * 提示照实说：拿到几个就说几个，失败就说为什么。
    */
   const refreshChannelModels = async (provider: string): Promise<void> => {
     setCatalogBusy(previous => new Set(previous).add(provider))
     try {
-      await fetch(POOL_CATALOG_REFRESH_PATH, {
+      const pack = await callPack('model.refreshCatalog', { provider })
+      if (pack.ok) {
+        const value = pack.value as { models?: unknown; error?: unknown } | undefined
+        const rows = modelsFrom(pack.value)
+        const failure = typeof value?.error === 'string' && value.error !== '' ? value.error : undefined
+        invalidatePoolSnapshot()
+        await load()
+        if (!mountedRef.current) return
+        // 失败时**照样刷新、照样把原因说出来**：目录还是旧的那份，但用户终于知道为什么。
+        setNotice(failure !== undefined
+          ? `${provider} 的模型没能更新：${failure}`
+          : `${provider} 的模型列表已重新读取（${String(rows.length)} 个）`)
+        return
+      }
+      /*
+        没有 pack 适配器的渠道（doubao / marvis）：它们是本插件自己的模型来源，
+        没有"上游目录"可刷。退回本插件那条路由，并且**这次读它的回答** ——
+        它答什么就转述什么，不再自己编一句"已重新读取"。
+      */
+      const response = await fetch(POOL_CATALOG_REFRESH_PATH, {
         method: 'POST',
         headers: { accept: 'application/json' },
         credentials: 'same-origin',
       })
+      const body = await response.json().catch(() => undefined) as
+        | { error?: unknown; regions?: Record<string, { source?: unknown; models?: unknown } | undefined> }
+        | undefined
+      if (!response.ok) {
+        throw new Error(typeof body?.error === 'string' ? body.error : `HTTP ${response.status}`)
+      }
       invalidatePoolSnapshot()
       await load()
-      setNotice(`${provider} 的模型列表已重新读取`)
+      if (!mountedRef.current) return
+      const said = body?.regions?.[provider]
+      const count = typeof said?.models === 'number' ? said.models : undefined
+      setNotice(count === undefined
+        ? `${provider} 没有可刷新的上游目录（${pack.error?.message ?? 'model.refreshCatalog refused'}）`
+        : `${provider} 的模型列表已重新读取（${String(count)} 个）`)
     } catch (cause: unknown) {
       setNotice(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -1783,6 +1848,21 @@ export function ChannelPoolSection({ t, active, onAddAccount, autoClaim, autoCla
   }
 
   useEffect(() => { void loadWithRetry() }, [])
+
+  /**
+   * 读 pack 的自动签到状态（全局一个）。
+   *
+   * 只读不写；失败就保留上一次的值（首次失败则保持 undefined，界面退回外部传入的
+   * `autoClaim`）。之所以每次 load 之后也读一次：这一轮可能在别处（定时任务）刚跑过，
+   * 「今日已领」与逐渠道结果都变了，而这一页是用户唯一能看见它的地方。
+   */
+  const loadAutoCheckin = async (): Promise<void> => {
+    const envelope = await callPack('usage.autoCheckin', {})
+    if (!envelope.ok) return
+    const state = autoCheckinFrom(envelope)
+    if (state !== undefined && mountedRef.current) setAutoCheckin(state)
+  }
+  useEffect(() => { void loadAutoCheckin() }, [])
 
   /* 数据有变化就（防抖）写一次本机快照，下次打开 DSH 第一帧用它 */
   useEffect(() => {
@@ -2681,7 +2761,7 @@ export function ChannelPoolSection({ t, active, onAddAccount, autoClaim, autoCla
     （pack 声明了 claim，或插件自己有签到路由）。
     原来这里写死 `channel.id === 'buddy'`，是基于「只跑国内版」的旧认知。
   */
-  const showAutomation = canClaim && onAutoClaim !== undefined
+  const showAutomation = canClaim && (onAutoClaim !== undefined || autoCheckin !== undefined)
 
   /*
     腾讯 Marvis：按 token 计，不是积分（设计稿 marvis.html）。
@@ -2735,6 +2815,77 @@ export function ChannelPoolSection({ t, active, onAddAccount, autoClaim, autoCla
     setEnabled(new Map())
     await load()
     await refreshBalances(provider, true)
+  }
+
+  /*
+    积分自动化：读写 pack 那个**全局**开关。
+
+    外部的 `autoClaim` / `onAutoClaim` 仍然保留作为退路 —— pack 没挂载（兄弟插件
+    持有，或冷启动还没 import 完）时 `usage.autoCheckin` 会答 refused，那时才用它。
+    两条路都走得通，界面上不必区分：用户点的都是「积分自动化」。
+  */
+  const autoClaimOn = autoCheckin?.enabled ?? autoClaim === true
+  const autoClaimBusyNow = autoCheckinBusy || autoClaimBusy === true
+  const autoClaimRunningNow = autoCheckinRunning || autoClaimRunning === true
+  const setAutoClaim = async (on: boolean): Promise<void> => {
+    setAutoCheckinBusy(true)
+    try {
+      const envelope = await callPack('usage.autoCheckin', { enabled: on })
+      const state = envelope.ok ? autoCheckinFrom(envelope) : undefined
+      if (state === undefined) {
+        // pack 不在（被兄弟插件持有 / 尚未挂载）：交给外部的调度器开关，
+        // 不要在这里假装自己成功了。
+        onAutoClaim?.(on)
+        return
+      }
+      if (mountedRef.current) {
+        setAutoCheckin(state)
+        setNotice(on
+          ? '已打开积分自动化：后台每天第一次启动时会自动领取所有渠道的积分'
+          : '已关闭积分自动化')
+      }
+    } finally {
+      if (mountedRef.current) setAutoCheckinBusy(false)
+    }
+  }
+  /**
+   * 「立即执行」：真的跑一轮 pack 的领取，而不是 WorkBuddy 那六个作业。
+   *
+   * 结果必须说清楚，因为「跑了但什么都没领到」有三种完全不同的原因
+   * （今天已领 / 这渠道没有签到接口 / 出错），只说"完成"等于没说。
+   */
+  const runAutoClaimNow = async (provider: string): Promise<void> => {
+    setAutoCheckinRunning(true)
+    try {
+      const envelope = await callPack('usage.autoCheckin', { force: true })
+      if (!envelope.ok) {
+        /*
+          pack 不在（被兄弟插件持有，或这一帧还没 import 完）：
+          退回外部那套调度器，至少和改动前的行为一致，而不是静默什么都不做。
+        */
+        if (onAutoClaimRun !== undefined) { onAutoClaimRun(); return }
+        if (mountedRef.current) setNotice(envelope.error?.message ?? '立即执行失败')
+        return
+      }
+      const state = autoCheckinFrom(envelope)
+      if (mountedRef.current && state !== undefined) setAutoCheckin(state)
+      // 逐渠道结果里挑出这一家：全局跑了一轮，但用户点的是这张卡上的按钮，
+      // 他要看的是这一家的结果。
+      const said = state?.channels.find(row => row.provider === provider)?.text
+      invalidatePoolSnapshot()
+      await load()
+      await refreshBalances(provider, true)
+      if (!mountedRef.current) return
+      setNotice(said !== undefined
+        ? `${provider}：${said}`
+        : (state?.lastResult !== undefined && state.lastResult !== ''
+            ? state.lastResult
+            : '这一轮跑完了，但没有可领取的积分'))
+    } catch (cause: unknown) {
+      if (mountedRef.current) setNotice(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (mountedRef.current) setAutoCheckinRunning(false)
+    }
   }
 
   return (
@@ -2949,33 +3100,39 @@ export function ChannelPoolSection({ t, active, onAddAccount, autoClaim, autoCla
                   type="button"
                   role="switch"
                   className="sw"
-                  aria-checked={autoClaim === true}
+                  aria-checked={autoClaimOn}
                   aria-label={t?.('channelpool.autoClaim') ?? '积分自动化'}
-                  disabled={autoClaimBusy === true}
-                  onClick={() => { onAutoClaim?.(autoClaim !== true) }}
+                  disabled={autoClaimBusyNow}
+                  onClick={() => { void setAutoClaim(!autoClaimOn) }}
                 />
                 <span>
                   {`${t?.('channelpool.claimedToday') ?? '今日已领'} ${String(claimedToday)}/${String(enabledAccounts.length)}`}
                 </span>
                 {/*
                   「立即执行」—— 自动化开着只是「到点会跑」，用户想马上领的时候没有入口。
-                  3.0 重做时 `runAutomationJob` 写好了却没人调用，这里把它接回来：
-                  按钮自己转圈到这一轮跑完，结果落在「今日已领」上。
+
+                  ⚠️ 它以前接的是 `runAutomationJob`（WorkBuddy 的六个作业）。那个作业
+                  里根本没有 CodeArts —— 点完界面转了一圈、WorkBuddy 那边跑完，这个渠道
+                  一次都没被碰过，用户只能回客户端手工签。
+                  现在跑的是 pack 的 `usage.autoCheckin { force: true }`：它绕开
+                  「今天已跑过就不再跑」那道闸，逐个渠道调 `credits.claimAll`。
                 */}
                 <button
                   type="button"
                   className="tiny"
-                  disabled={autoClaimRunning === true}
+                  disabled={autoClaimRunningNow}
                   title={t?.('channelpool.autoClaimRunHint') ?? '立刻跑一轮领取，不用等到预定时间'}
-                  onClick={() => { onAutoClaimRun?.() }}
+                  onClick={() => { void runAutoClaimNow(channel.id) }}
                 >
-                  {autoClaimRunning === true
+                  {autoClaimRunningNow
                     ? (t?.('channelpool.autoClaimRunning') ?? '领取中…')
                     : (t?.('channelpool.autoClaimRun') ?? '立即执行')}
                 </button>
               </div>
               <span className="policy-hint">
-                {t?.('channelpool.autoClaimHint') ?? '开着就会在后台领每天的积分，不用手动点。'}
+                {autoCheckin?.lastResult !== undefined && autoCheckin.lastResult !== ''
+                  ? `上一轮（${autoCheckin.ranToday ? '今天' : '最近'}）：${autoCheckin.lastResult}`
+                  : (t?.('channelpool.autoClaimHint') ?? '开着就会在后台领每天的积分，不用手动点。')}
               </span>
             </div>
           )}

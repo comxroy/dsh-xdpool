@@ -436,6 +436,19 @@ export const CHANNEL_PACK_METHODS: ReadonlySet<string> = new Set([
   'backup.export',
   'backup.import',
   'backup.status',
+  /**
+   * Force one channel's model catalogue to be re-read from its vendor.
+   *
+   * [本地扩展] 由 `tools/patch-pack-catalog-refresh.mjs` 加进 pack。为什么需要它：
+   * 每个适配器把 `remoteModels` 缓存到自己进程里（TTL 10 分钟 + 30 秒冷却），
+   * 而上游那条 `models/refresh` 路由刷的是**本插件自己的聚合目录**（只有 cn/global
+   * 两个 WorkBuddy 区域），对 pack 管着的 CodeArts / LobsterAI / Raccoon / TRAE /
+   * Loomy 完全无效 —— 这就是「点重新获取模型没反应」的根因。
+   *
+   * 它返回 `{provider, models:[{id,name}], error?}`：拿到几个条目照实说几个，
+   * 拿不到就把上游的原因（例如 LobsterAI 的 40302 账号限制，带恢复时间）原样带回。
+   */
+  'model.refreshCatalog',
   'provider.status',
   'usage.autoCheckin',
 ])
