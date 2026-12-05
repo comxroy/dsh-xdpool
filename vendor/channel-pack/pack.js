@@ -1299,6 +1299,21 @@ var init_oauth = __esm({
 });
 
 // vendor/channel-pack/src/login.ts
+/**
+ * CodeArts 国际站主机名切换（issue #244）。
+ *
+ * 大陆站与国际站是两套完全独立的账号体系，包里所有华为端点都写死大陆字面量，
+ * 国际站账号在登录门户就被拒。这里按环境变量把主机名换成 ap-southeast-1；
+ * 未设置时逐字节保持现状（默认行为不变）。
+ * STS token 交换端点两站共享（magpie 实测），**刻意不改写**。
+ */
+function codeartsSiteHost(base) {
+  if (process.env.DSH_XDPOOL_CODEARTS_INTL !== "1") return base;
+  return base
+    .replace("snap-access.cn-north-4.myhuaweicloud.com", "snap-access.ap-southeast-1.myhuaweicloud.com")
+    .replace("codearts.huaweicloud.com", "codearts.ap-southeast-1.huaweicloud.com")
+    .replace("opengw.developer.huaweicloud.com", "opengw.ap-southeast-1.huaweicloud.com");
+}
 var login_exports = {};
 __export(login_exports, {
   CODEARTS_LOGIN_BASE: () => CODEARTS_LOGIN_BASE,
@@ -1629,7 +1644,7 @@ var init_login = __esm({
     init_oauth();
     CODEARTS_LOGIN_BASE = "https://devcloud.cn-north-4.huaweicloud.com/doer/redirect";
     HUAWEI_AUTH_BASE = "https://auth.huaweicloud.com/authui/login.html";
-    CREDENTIAL_ENDPOINT = "https://snap-access.cn-north-4.myhuaweicloud.com/snap-manager/v1/login/ticket";
+    CREDENTIAL_ENDPOINT = codeartsSiteHost("https://snap-access.cn-north-4.myhuaweicloud.com/snap-manager/v1/login/ticket");
     PLUGIN_NAME = "snap_jetbrains";
     PLUGIN_VERSION = "26.3.3";
     CORS_HEADERS = {
@@ -1638,8 +1653,8 @@ var init_login = __esm({
       "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
       "Access-Control-Max-Age": "86400"
     };
-    PORTAL_AUTHORIZE_BASE = "https://codearts.huaweicloud.com/portal/authorize";
-    PORTAL_LOGIN_BASE = "https://codearts.huaweicloud.com/portal/login";
+    PORTAL_AUTHORIZE_BASE = codeartsSiteHost("https://codearts.huaweicloud.com/portal/authorize");
+    PORTAL_LOGIN_BASE = codeartsSiteHost("https://codearts.huaweicloud.com/portal/login");
     LOGIN_PLUGIN_NAME = "snap_AIIDE";
     LOGIN_PLUGIN_VERSION = "5.2.0";
     OAUTH_THEME = "2";
@@ -31477,8 +31492,8 @@ ${canonicalHash}`;
 }
 
 // vendor/channel-pack/src/models.ts
-var OPENGW_GATEWAY_CONFIG_URL = "https://opengw.developer.huaweicloud.com/api/v1/gateway/config";
-var SNAP_MODEL_BUILTIN_URL = "https://snap-access.cn-north-4.myhuaweicloud.com/v1/model/builtin";
+var OPENGW_GATEWAY_CONFIG_URL = codeartsSiteHost("https://opengw.developer.huaweicloud.com/api/v1/gateway/config");
+var SNAP_MODEL_BUILTIN_URL = codeartsSiteHost("https://snap-access.cn-north-4.myhuaweicloud.com/v1/model/builtin");
 var CODEARTS_MODELS_CACHE_FILENAME = "codearts_models.json";
 var CODEARTS_BENEFIT_CACHE_FILENAME = "codearts_benefit_models.json";
 var CODEARTS_BENEFIT_FALLBACK = ["glm-5.3-flash", "deepseek-v4.1-flash"];
@@ -31487,12 +31502,16 @@ var MODEL_REFRESH_INTERVAL_MS = 2 * 36e5;
 var memoryCache;
 var benefitMemoryCache;
 function normalizeModelId(id) {
-  if (id.length > 5) {
-    const suffix = id.slice(-5);
-    if (suffix.startsWith("-") && /^\d{4}$/.test(suffix.slice(1))) {
-      return id.slice(0, -5);
-    }
-  }
+  // Do NOT strip the trailing -NNNN build tag.
+  //
+  // The gateway publishes `deepseek-v4.1-flash-1017` and grants the account the
+  // SAME id. Stripping "-1017" produced `deepseek-v4.1-flash`, which the gateway
+  // rejects with TM.000010051 ("您当前无权调用该模型") — a message that reads like
+  // a broken credential while the credential is perfectly valid. Measured against
+  // the live endpoint: bare `deepseek-v4.1-flash` → TM.000010051,
+  // `deepseek-v4.1-flash-1017` → HTTP 200. Every other builtin id (GLM-5.2,
+  // glm-5.3, kimi-k3, speed, ...) carries no such suffix, so returning the raw id
+  // is correct for the whole catalogue.
   return id;
 }
 function parseModelInfo(m, seen) {
@@ -31504,7 +31523,23 @@ function parseModelInfo(m, seen) {
   const name2 = typeof rawName === "string" && rawName.length > 0 ? normalizeModelId(rawName) : id;
   if (seen.has(id)) return void 0;
   seen.add(id);
-  return { id, name: name2 };
+  // Keep the capacity the gateway actually publishes.
+  //
+  // The builtin catalogue already answers `context_window` and `max_tokens` per
+  // model (deepseek-v4.1-flash-1017 → 1048576/65536, openpangu-2.1-pro →
+  // 524288/65535, kimi-k3 → 1048576/65536, ...), but this function used to
+  // discard them and the adapter fell back to a hand-maintained table listing
+  // only 9 ids. Any model missing from that table resolved with no contextWindow
+  // at all, and the host's compaction planner then refused the switch with
+  // "no context capacity for codearts/<model>". Prefer the vendor number; the
+  // static table stays as the offline fallback.
+  const out = { id, name: name2 };
+  const cw = Number(m["context_window"]);
+  if (Number.isFinite(cw) && cw > 0) out.contextWindow = cw;
+  const mt = Number(m["max_tokens"]);
+  if (Number.isFinite(mt) && mt > 0) out.maxTokens = mt;
+  if (typeof m["supports_images"] === "boolean") out.supportsImages = m["supports_images"];
+  return out;
 }
 function extractJsonArray(text, path2) {
   try {
@@ -31555,7 +31590,13 @@ async function fetchCodeArtsRemoteModels(credential, fetcher = fetch) {
           const rawId = typeof entry["model_id"] === "string" ? entry["model_id"] : "";
           const mi = parseModelInfo(entry, seen);
           if (mi) {
-            if (rawId.length > 0 && normalizeModelId(rawId) === rawId) benefitIds.push(mi.id);
+            // The original test was `normalizeModelId(rawId) === rawId`, i.e.
+            // "this id carried no -NNNN build tag after normalisation". Now that
+            // normalizeModelId is a pass-through, that test is always true and
+            // every gateway model would be filed as a benefit model. Ask the
+            // question the code actually means instead.
+            const hasBuildTag = /-\d{4}$/u.test(rawId);
+            if (rawId.length > 0 && !hasBuildTag) benefitIds.push(mi.id);
             models.push(mi);
           }
         }
@@ -32868,7 +32909,7 @@ function registerAdapterIdempotent(llm, providers, adapter, warn) {
 }
 
 // vendor/channel-pack/src/llm-adapter.ts
-var CHAT_API_BASE = "https://snap-access.cn-north-4.myhuaweicloud.com/api/v2";
+var CHAT_API_BASE = codeartsSiteHost("https://snap-access.cn-north-4.myhuaweicloud.com/api/v2");
 var PROVIDER = "codearts";
 var BENEFIT_NOT_FOUND_CODE = "BENEFIT_NOT_FOUND";
 var CODEARTS_BENEFIT_NOT_FOUND_ERROR_CODE = "InferHub.4004.200";
@@ -32929,20 +32970,43 @@ var IMAGE_MODELS = /* @__PURE__ */ new Set([
   "deepseek-v4.1-flash",
   "kimi-k2.6-vl"
 ]);
-/** Window for one id, or undefined when this channel publishes none. */
-function contextWindowFor(model) {
-  return CONTEXT_WINDOWS.get(String(model).toLowerCase());
+/**
+ * Window for one id.
+ *
+ * Order of truth:
+ *   1. the value the gateway published for THIS id (`remote`),
+ *   2. exact match in the static table,
+ *   3. the base id's entry when this id carries a -NNNN build tag.
+ *
+ * The build tag is a release pointer, not a different model: it changes which
+ * build answers, not how much it can hold. Without step 3 a tagged id resolved
+ * with no window at all and the host refused to switch models.
+ */
+function contextWindowFor(model, remote) {
+  const fromRemote = Number(remote);
+  if (Number.isFinite(fromRemote) && fromRemote > 0) return fromRemote;
+  var key = String(model).toLowerCase();
+  var exact = CONTEXT_WINDOWS.get(key);
+  if (exact !== void 0) return exact;
+  var base = key.replace(/-\d{4}$/u, "");
+  return base === key ? void 0 : CONTEXT_WINDOWS.get(base);
 }
 /** Input modalities for one id; text is the floor every model here meets. */
-function modalitiesFor(model) {
-  return IMAGE_MODELS.has(String(model).toLowerCase()) ? ["text", "image"] : ["text"];
+function modalitiesFor(model, remoteSupportsImages) {
+  if (remoteSupportsImages === false) return ["text"];
+  if (remoteSupportsImages === true) return ["text", "image"];
+  var key = String(model).toLowerCase();
+  if (IMAGE_MODELS.has(key)) return ["text", "image"];
+  // same base-id fallback as contextWindowFor
+  var base = key.replace(/-\d{4}$/u, "");
+  return base !== key && IMAGE_MODELS.has(base) ? ["text", "image"] : ["text"];
 }
 function contentToText(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content.filter((block) => typeof block === "object" && block !== null && block.type === "text").map((block) => String(block.text)).join("");
 }
-function serializeMessages(messages) {
+async function serializeMessages(messages, readImage) {
   const normalized = normalizeHarnessMessages(messages);
   const wire = [];
   const { keepCallIds, keepResultIds } = resolveToolPairing(normalized);
@@ -32977,13 +33041,38 @@ function serializeMessages(messages) {
     const content = Array.isArray(message2.content) ? message2.content : [];
     const toolResults = content.filter((block) => typeof block === "object" && block !== null && block.type === "tool-result");
     const text = contentToText(message2.content);
-    if (text.length > 0 || toolResults.length === 0) wire.push({ role: "user", content: text });
+    const images = content.filter((block) => block?.type === "image");
+    if (images.length > 0) {
+      if (typeof readImage !== "function") throw new Error("codearts: image attachment bridge is unavailable");
+      const parts = [];
+      let imageBytes = 0;
+      for (const block of content) {
+        if (block.type === "text") parts.push({ type: "text", text: String(block.text) });
+        if (block.type !== "image") continue;
+        const image = await readImage(block.attachment);
+        if (!image?.data?.length || !/^image\/(png|jpeg|webp|gif)$/.test(image.mediaType)) {
+          throw new Error("codearts: invalid image attachment");
+        }
+        imageBytes += image.data.length;
+        if (imageBytes > 20971520) throw new Error("codearts: image attachment budget exceeded");
+        parts.push({ type: "image_url", image_url: { url: `data:${image.mediaType};base64,${Buffer.from(image.data).toString("base64")}` } });
+      }
+      wire.push({ role: "user", content: parts });
+    } else if (text.length > 0 || toolResults.length === 0) wire.push({ role: "user", content: text });
     for (const result of toolResults) {
       if (!keepResultIds.has(String(result.toolCallId))) continue;
+      let resultText = contentToText(result.content) || "(no output)";
+      if (imageUrls !== void 0 && Array.isArray(result.content)) {
+        const resultParts = codeArtsContentParts(result.content, imageUrls);
+        if (resultParts !== void 0) {
+          const joined = resultParts.filter((part) => part.type === "text").map((part) => String(part.text)).join("");
+          if (joined.length > 0) resultText = joined;
+        }
+      }
       wire.push({
         role: "tool",
         tool_call_id: String(result.toolCallId),
-        content: contentToText(result.content) || "(no output)"
+        content: resultText
       });
     }
   }
@@ -33017,7 +33106,7 @@ function buildDsmlSystemPrompt(tools) {
     toolJson
   ].join("\n");
 }
-var QUEUE_STATUS_BASE = "https://snap-access.cn-north-4.myhuaweicloud.com/api/v1/queue/status";
+var QUEUE_STATUS_BASE = codeartsSiteHost("https://snap-access.cn-north-4.myhuaweicloud.com/api/v1/queue/status");
 var QUEUE_RETRY_DELAY_MS = 1e4;
 var QUEUE_MAX_ATTEMPTS2 = 180;
 function resolveFirstTokenTimeoutMs() {
@@ -33439,7 +33528,7 @@ var CodeArtsAdapter = class extends LlmAdapter {
    */
   listAllModels() {
     const source = this.remoteModels ?? DEFAULT_MODELS.map((id) => ({ id, name: id }));
-    return source.filter((m) => !/-VL-/i.test(m.id) && !/-VL$/i.test(m.id)).map((m) => ({ id: m.id, name: m.name }));
+    return source.filter((m) => !/-VL-/i.test(m.id) && !/-VL$/i.test(m.id)).map((m) => ({ ...m }));
   }
   async listModels(_provider) {
     if (!await providerCatalogVisible(this.options.accountPool, PROVIDER)) return [];
@@ -33448,13 +33537,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
     const disabled = this.options.accountPool?.disabledModelsFor(PROVIDER);
     const listed = disabled === void 0 || disabled.size === 0 ? visible : visible.filter((m) => !disabled.has(m.id));
     return listed.map((m) => {
-      const contextWindow = contextWindowFor(m.id);
+      const contextWindow = contextWindowFor(m.id, m.contextWindow);
       return {
         provider: PROVIDER,
         id: m.id,
         name: m.name,
-        inputModalities: modalitiesFor(m.id),
-        maxTokens: CODEARTS_MAX_OUTPUT_TOKENS,
+        inputModalities: modalitiesFor(m.id, m.supportsImages),
+        maxTokens: Math.min(m.maxTokens ?? CODEARTS_MAX_OUTPUT_TOKENS, CODEARTS_MAX_OUTPUT_TOKENS),
         ...contextWindow === void 0 ? {} : { contextWindow }
       };
     });
@@ -33463,15 +33552,15 @@ var CodeArtsAdapter = class extends LlmAdapter {
     await this.ensureRemoteModels();
     const remoteModel = this.remoteModels?.find((m) => m.id === model);
     const name2 = remoteModel?.name ?? model;
-    const contextWindow = contextWindowFor(model);
+    const contextWindow = contextWindowFor(model, remoteModel?.contextWindow);
     const resolved = {
       provider,
       id: model,
       name: name2,
-      inputModalities: modalitiesFor(model),
+      inputModalities: modalitiesFor(model, remoteModel?.supportsImages),
       // catalogFactsFor() forwards this as fact.maxTokens; without it the host
       // has no way to learn the ceiling and passes its own catalog value through.
-      defaultMaxTokens: CODEARTS_MAX_OUTPUT_TOKENS
+      defaultMaxTokens: Math.min(remoteModel?.maxTokens ?? CODEARTS_MAX_OUTPUT_TOKENS, CODEARTS_MAX_OUTPUT_TOKENS)
     };
     if (contextWindow !== void 0) resolved.context = { contextWindow };
     // [xdpool-local] CODEARTS_EFFORT_LABELS —— 本网关只认 thinking.type 两态，见 tools/patch-pack-codearts-effort-labels.mjs
@@ -33519,7 +33608,7 @@ var CodeArtsAdapter = class extends LlmAdapter {
       }
       if (currentAccountId) reportLedgerAccount(PROVIDER, currentAccountId);
     }
-    const messages = serializeMessages(options.messages);
+    const messages = await serializeMessages(options.messages, this.options.readImage);
     if (options.system !== void 0 && options.system.length > 0) {
       messages.unshift({ role: "system", content: options.system });
     }
@@ -33567,7 +33656,7 @@ var CodeArtsAdapter = class extends LlmAdapter {
       // 因此这是上限而不只是默认值：调用方传来的更大值（宿主模型目录里别的
       // provider 带 384000）会被原样发出并触发 INVALID_REQUEST，必须收回；
       // 调用方主动设的较小值保留。
-      max_tokens: Math.min(options.maxTokens ?? CODEARTS_MAX_OUTPUT_TOKENS, CODEARTS_MAX_OUTPUT_TOKENS),
+      max_tokens: Math.min(options.maxTokens ?? CODEARTS_MAX_OUTPUT_TOKENS, CODEARTS_MAX_OUTPUT_TOKENS, this.remoteModels?.find((m) => m.id === options.model)?.maxTokens ?? CODEARTS_MAX_OUTPUT_TOKENS),
       ...wireTools !== void 0 && wireTools.length > 0 ? { tools: wireTools } : {}
     });
     const url = `${CHAT_API_BASE}/chat/completions`;
@@ -43289,14 +43378,20 @@ var LoomyAdapter = class extends LlmAdapter7 {
       ...options.stop !== void 0 && options.stop.length > 0 ? { stop: options.stop } : {},
       ...effort !== void 0 ? { reasoning_effort: effort } : {},
       ...options.tools !== void 0 && options.tools.length > 0 ? {
-        tools: options.tools.map((tool) => ({
-          type: "function",
-          function: {
-            name: tool.name,
-            ...tool.description.length > 0 ? { description: tool.description } : {},
-            ...tool.parameters === void 0 ? {} : { parameters: tool.parameters }
+        // DSH 内部形状是 {name,description,parameters}；个别宿主直接递 OpenAI 形状
+        // {type,function:{...}}，那时 tool.description 是 undefined，.length 会抛
+        // TypeError → 502（issue #234）。两种都认。
+        tools: options.tools.map((tool) => {
+          const fn = tool.function ?? tool
+          return {
+            type: "function",
+            function: {
+              name: fn.name,
+              ...fn.description?.length > 0 ? { description: fn.description } : {},
+              ...fn.parameters === void 0 ? {} : { parameters: fn.parameters }
+            }
           }
-        }))
+        })
       } : {}
     });
     const send = async (token) => {
@@ -43794,14 +43889,20 @@ var RaccoonAdapter = class extends LlmAdapter8 {
       // ⚠️ tools 必须真的下发到请求体**顶层**：Qoder/TRAE 都因漏发而让模型
       // 在正文里臆造 XML 工具调用，harness 认不出 → 任务终止。
       ...options.tools !== void 0 && options.tools.length > 0 ? {
-        tools: options.tools.map((tool) => ({
-          type: "function",
-          function: {
-            name: tool.name,
-            ...tool.description.length > 0 ? { description: tool.description } : {},
-            ...tool.parameters === void 0 ? {} : { parameters: tool.parameters }
+        // DSH 内部形状是 {name,description,parameters}；个别宿主直接递 OpenAI 形状
+        // {type,function:{...}}，那时 tool.description 是 undefined，.length 会抛
+        // TypeError → 502（issue #234）。两种都认。
+        tools: options.tools.map((tool) => {
+          const fn = tool.function ?? tool
+          return {
+            type: "function",
+            function: {
+              name: fn.name,
+              ...fn.description?.length > 0 ? { description: fn.description } : {},
+              ...fn.parameters === void 0 ? {} : { parameters: fn.parameters }
+            }
           }
-        }))
+        })
       } : {},
       // 思考开关（开 / 关）。⚠️ **必须在 `extra_body` 内** —— 实测放顶层会被忽略
       //（连非法值都不报错）。不传档位时不发该字段，保持服务端默认（= 开）。
@@ -58342,7 +58443,7 @@ function roundCredits2(value) {
 }
 
 // vendor/channel-pack/src/codearts-credits.ts
-var CODEARTS_SNAP_ENGINE_URL = "https://snap-access.cn-north-4.myhuaweicloud.com";
+var CODEARTS_SNAP_ENGINE_URL = codeartsSiteHost("https://snap-access.cn-north-4.myhuaweicloud.com");
 var CODEARTS_PACKAGE_INFO_PATH = "/snap-manager/v1/statistics/plugin";
 var CODEARTS_OPS_DELIVERY_PATH = "/v1/ops/delivery";
 var CODEARTS_OPS_CLAIM_PATH = "/v1/ops/claim";
@@ -58359,7 +58460,9 @@ var CREDIT_METRIC_LABELS = {
   usageTotalPackageCredit: "\u603B\u79EF\u5206\u5305",
   usageBasicPackageCredit: "\u57FA\u7840\u79EF\u5206\u5305",
   usageOnDemandPackageCredit: "\u6309\u9700\u79EF\u5206\u5305",
-  usageBonusPackageCredit: "\u8D60\u9001\u79EF\u5206\u5305"
+  usageBonusPackageCredit: "\u8D60\u9001\u79EF\u5206\u5305",
+  // \u56FD\u9645\u7AD9\uFF08issue #244\uFF09\uFF1Atoken \u5957\u9910\u53EA\u62A5\u4E00\u4E2A usage_token_num \u7A97\u53E3\u3002
+  usageTokenNum: "Token \u5957\u9910"
 };
 var TOTAL_CREDIT_METRIC = "usageTotalPackageCredit";
 var UNPARSABLE_RESPONSE_MESSAGE3 = "\u8BF7\u6C42\u5931\u8D25\u6216\u54CD\u5E94\u65E0\u6CD5\u89E3\u6790";
@@ -58477,6 +58580,23 @@ function parseCreditBalance(metrics) {
     const used = readNumber8(record, "package_credit_used");
     const remain = readNumber8(record, "package_credit_remain");
     if (name2 === TOTAL_CREDIT_METRIC) totalRemain = remain;
+    // 国际站 token 套餐（issue #244）：字段名不同，只有套餐总量，无已用/剩余拆分。
+    if (amount <= 0 && remain <= 0 && name2 === "usageTokenNum") {
+      amount = readNumber8(record, "package_token_amount");
+      if (amount > 0) packages.push({
+        name: CREDIT_METRIC_LABELS.usageTokenNum,
+        unit: "credit",
+        remaining: amount,
+        total: amount,
+        used: 0,
+        active: true,
+        cycleStartTime: readString6(record, "start_date"),
+        cycleEndTime: readString6(record, "end_date"),
+        expiredTime: ""
+      });
+      sawAnyCreditMetric = true;
+      continue;
+    }
     if (amount <= 0 && remain <= 0) continue;
     packages.push({
       name: label,
@@ -58561,6 +58681,11 @@ function findDailyCheckinActivity(activities) {
   return activities.find((activity) => activity.type === CODEARTS_DAILY_LOGIN_TYPE);
 }
 async function claimCodeArtsDailyCheckin(credential, fetcher = fetch) {
+  /* 国际站没有积分批次/每日签到（issue #244）：ops 端点在那边是 404，
+     与其报「活动列表查询失败」，不如直接如实答 inactive。 */
+  if (process.env.DSH_XDPOOL_CODEARTS_INTL === "1") {
+    return { kind: "inactive", message: "国际站无每日签到活动" };
+  }
   const infoResult = await fetchCodeArtsAccountInfoDetailed(credential, fetcher);
   if (!infoResult.ok) {
     return { kind: "failed", code: -1, message: `\u8D26\u6237\u4FE1\u606F\u67E5\u8BE2\u5931\u8D25\uFF1A${infoResult.message}` };
@@ -67135,10 +67260,13 @@ async function* consumeMinimaxSse(options) {
         yield { type: "reasoning-delta", index, text: d.thinking };
       } else if (d.type === "input_json_delta" && typeof d.partial_json === "string") {
         if (state !== void 0) state.toolArgs += d.partial_json;
+        // name 必须带上：网关拿它写 tool_call 记录，pi 重放时缺 name 的调用会被
+        // 400 拒掉（issue #226）。其余 tool-call-delta 站点都发了，这里是唯一漏的。
         yield {
           type: "tool-call-delta",
           index,
           id: ToolCallId8(state?.toolId ?? ""),
+          ...state?.toolName.length > 0 ? { name: state.toolName } : {},
           argumentsDelta: d.partial_json
         };
       }
@@ -68966,7 +69094,10 @@ var OPENCODE_CATALOG_TIMEOUT_MS = 8e3;
 var name = "codearts-auth";
 var inject = ["credentials", "commands", "llm"];
 var Config = Schema2.object({
-  providers: Schema2.dict(Schema2.any()).default({}).volatile()
+  providers: (() => {
+    const schema = Schema2.dict(Schema2.any()).default({});
+    return typeof schema.volatile === "function" ? schema.volatile() : schema;
+  })()
 });
 function registerProviderSettings(ctx, ...namespaces) {
   const settings = settingsOf(ctx);
@@ -69254,6 +69385,7 @@ function apply(ctx, config = {}) {
     ctx.logger.warn(`[channel-pack] \u6E05\u7406 WorkBuddy \u65E7\u7248\u8D26\u53F7\u5931\u8D25\uFF1A${String(error)}`);
   });
   const codearts = registerCodeArtsLlm(ctx, {
+    readImage: makeReadImage(ctx),
     credentialRef: credentialRef16(CODEARTS_CREDENTIAL_REF),
     resolveCredential: async () => {
       const available2 = await pool.getAvailableAccount("codearts", "");
@@ -69267,6 +69399,9 @@ function apply(ctx, config = {}) {
       if (available2) await service.refreshAccountCredential(available2.entry.credentialRef, pool, available2.entry.id);
     },
     fetchRemoteModels: () => service.refreshModels(pool),
+    // [xdpool-local] issue #215: 把附件服务桥接给 CodeArtsAdapter，否则图片块会被静默丢弃。
+    readImage: makeReadImage(ctx),
+    readImageRequest: makeReadImageRequest(ctx),
     accountPool: pool
   });
   const resolveBuddyCredentialByRef = async (refName) => {

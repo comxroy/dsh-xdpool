@@ -109,6 +109,15 @@ export const AUTOCLAW_WALLET_LABELS: Readonly<Record<string, string>> = {
 /** One stored account. */
 export interface AutoclawCredential {
   site: string
+  /**
+   * The local stable id of this account.
+   *
+   * Written by the store; a record that predates ids gets one derived on read. A token rotation
+   * keeps the id, which is what makes "same account" distinguishable from "second account".
+   */
+  id?: string
+  /** The vendor's own account id — the browser sign-in reads it from `autoglm/userId`. */
+  accountId?: string
   accessToken: string
   refreshToken?: string
   nickname?: string
@@ -197,6 +206,8 @@ export function parseAutoclawCredential(input: string): { accessToken?: string; 
 /** The SMS code endpoints. */
 export const AUTOCLAW_SEND_CODE_PATH = '/userapi/v1/agent-send-code'
 export const AUTOCLAW_LOGIN_PATH = '/userapi/v1/agent-login'
+/** 到期前换新 accessToken（issue #223）。 */
+export const AUTOCLAW_REFRESH_PATH = '/userapi/v1/refresh'
 
 /**
  * The device id the login endpoints expect.

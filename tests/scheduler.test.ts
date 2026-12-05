@@ -17,7 +17,14 @@ import { readFileSync } from 'node:fs'
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+
+/** 关抖动：这些测试用固定时钟断言整点触发（#231/#232 的抖动是另一条测试的事）。 */
+vi.hoisted(() => {
+  process.env['XDPOOL_SCHEDULE_JITTER_MIN'] = '0'
+  process.env['XDPOOL_ACCOUNT_DELAY_MS'] = '0'
+  process.env['XDPOOL_ACCOUNT_DELAY_JITTER'] = '0'
+})
 import { WorkBuddyAccountPool } from '../src/accounts.ts'
 import type { WorkBuddyCredential } from '../src/accounts.ts'
 import { AUTOMATION_JOB_KINDS, WorkBuddyScheduler, dayKey, isFireHour, slotKey } from '../src/scheduler.ts'
@@ -91,6 +98,8 @@ interface FakeUpstream {
   firstUid: string | undefined
   /** Make check-in answer "already checked in today". */
   alreadyCheckedIn: boolean
+  /** Credits the status endpoint reports as already paid today (issue #221). */
+  todayCredit: number
   /** Streak status the fake reports; default has every tier locked. */
   streak: {
     days: number
@@ -131,6 +140,7 @@ function fakeUpstream(): FakeUpstream {
     firstUid: undefined,
     /** Make check-in answer "already checked in today". */
     alreadyCheckedIn: false,
+    todayCredit: 100,
     streak: {
       days: 1,
       monthTotalDays: 1,
@@ -189,8 +199,8 @@ function fakeUpstream(): FakeUpstream {
     // The read the scheduler now performs BEFORE claiming. Mirrors the upstream:
     // it reports whether today is already collected, so a repeat check-in can be
     // skipped instead of provoked into an error.
-    async fetchCheckinStatus(): Promise<{ todayCheckedIn: boolean }> {
-      return { todayCheckedIn: state.alreadyCheckedIn }
+    async fetchCheckinStatus(): Promise<{ todayCheckedIn: boolean; todayCredit: number }> {
+      return { todayCheckedIn: state.alreadyCheckedIn, todayCredit: state.todayCredit }
     },
     async claimDailyCheckin(): Promise<{ credit: number; streakDays: number; isStreakDay: boolean }> {
       guard('checkin')
@@ -934,6 +944,14 @@ describe('manual run-all', () => {
     // look broken and inflate the summary the card shows.
     const summary = await scheduler.runAll()
     expect(summary.failed).toBe(0)
+    /**
+     * issue #221：桌面端已签到时，状态回「已领 + 100」。以前代码直接 break
+     * 不记账，卡片显示「今日已领 0/1」；现在必须把上游当天实发额写进账本。
+     */
+    const status = scheduler.status()
+    const account = pool.list()[0]
+    expect(status.earningsToday[account.id]?.checkinCredit ?? 0).toBe(100)
+    expect(upstream.calls.filter(call => call === 'checkin').length).toBe(0)
   })
 
   it('still reports a genuine check-in failure', async () => {
@@ -954,6 +972,84 @@ describe('manual run-all', () => {
     })
     const summary = await scheduler.runAll()
     expect(summary.failed).toBe(1)
+  })
+})
+
+describe('running one job on demand', () => {
+  /** Wait for a background pass to reach a state, or fail loudly. */
+  async function until(check: () => boolean, what: string): Promise<void> {
+    const deadline = Date.now() + 5_000
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+  }
+
+  /** A scheduler with no scheduled hours: every run here is a manual one. */
+  function build(pool: WorkBuddyAccountPool, upstream: FakeUpstream): WorkBuddyScheduler {
+    return new WorkBuddyScheduler(pool, upstream.client, {
+      enabled: true,
+      checkinHours: [],
+      reportHours: [],
+      taskHours: [],
+      streakHours: [],
+      accountDelayMs: 0,
+      eventScoreWaitMs: 0,
+      expertGapMs: 0,
+      now: () => beijing(2026, 8, 23, 11, 0, 0),
+      logger: {},
+    })
+  }
+
+  it('runs only the job the card names', async () => {
+    // The route used to drop the job name and call the full pass, so pressing
+    // "run check-in" ran every job — extra upstream calls the user did not ask for.
+    const { pool, upstream } = await harness(1)
+    const scheduler = build(pool, upstream)
+    expect(scheduler.startRun('report')).toBe(true)
+    await until(() => upstream.calls.includes('report'), 'the report call')
+    await until(() => scheduler.status().runInProgress === false, 'the run to finish')
+    // No other job's endpoints were touched: check-in and the task centre are
+    // the ones whose extra calls the dropped job name used to cause.
+    expect(upstream.calls.filter(call =>
+      call === 'checkin' || call.startsWith('claim:') || call.startsWith('acceptTasks'))).toEqual([])
+    expect(scheduler.status().jobs.report.ok).toBeGreaterThan(0)
+    expect(scheduler.status().jobs.checkin.ok).toBe(0)
+  })
+
+  it('re-runs the named job only when force is set', async () => {
+    const { pool, upstream } = await harness(1)
+    const scheduler = build(pool, upstream)
+    scheduler.startRun('report')
+    await until(() => upstream.calls.filter(call => call === 'report').length === 1, 'the first report call')
+    await until(() => scheduler.status().runInProgress === false, 'the first run to finish')
+
+    // Second press inside the same hour: nothing starts, and the answer says so.
+    // It used to return true while runNow short-circuited, so the card flashed
+    // "started" for a no-op the user could not see.
+    expect(scheduler.startRun('report')).toBe(false)
+    await until(() => scheduler.status().runInProgress === false, 'the no-op run to finish')
+    expect(upstream.calls.filter(call => call === 'report')).toHaveLength(1)
+
+    expect(scheduler.startRun('report', true)).toBe(true)
+    await until(() => upstream.calls.filter(call => call === 'report').length === 2, 'the forced report call')
+  })
+
+  it('keeps the whole-pass meaning of "all"', async () => {
+    const { pool, upstream } = await harness(1)
+    const scheduler = build(pool, upstream)
+    expect(scheduler.startRun('all')).toBe(true)
+    await until(() => scheduler.status().runInProgress === false, 'the full pass to finish')
+    expect(upstream.calls).toContain('report')
+    expect(upstream.calls).toContain('checkin')
+  })
+
+  it('refuses to overlap a second run with one already in flight', async () => {
+    const { pool, upstream } = await harness(1)
+    const scheduler = build(pool, upstream)
+    expect(scheduler.startRun('all')).toBe(true)
+    expect(scheduler.startRun('checkin')).toBe(false)
+    await until(() => scheduler.status().runInProgress === false, 'the full pass to finish')
   })
 })
 
@@ -1174,11 +1270,21 @@ describe('automation job list parity', () => {
   function cardJobKinds(): string[] {
     // Read as text rather than importing the card: importing the component
     // drags in the host's CSS modules, which this Node test environment
-    // cannot load. Parsing the one line it declares the list on is enough,
-    // and the failure mode it guards against is exactly a stale list.
-    const src = readFileSync(new URL('../src/client/PoolCard.tsx', import.meta.url), 'utf8')
-    const match = /AUTOMATION_JOBS = \[([^\]]+)\]/.exec(src)
-    if (match === null) throw new Error("AUTOMATION_JOBS not found in PoolCard.tsx")
+    // cannot load. Parsing the declaration is enough, and the failure mode it
+    // guards against is exactly a stale list.
+    //
+    // The literal moved to `status-paths.ts` when the per-job rows came back
+    // (#222 UI): the card and the channel section both need the list, and
+    // status-paths is the node-free module both can import. PoolCard now
+    // aliases it, so this also asserts the alias really points at it — a card
+    // that quietly kept its own copy would go stale all the same.
+    const card = readFileSync(new URL('../src/client/PoolCard.tsx', import.meta.url), 'utf8')
+    if (!/AUTOMATION_JOBS = POOL_AUTOMATION_JOB_KINDS/u.test(card)) {
+      throw new Error('PoolCard.tsx no longer aliases POOL_AUTOMATION_JOB_KINDS')
+    }
+    const src = readFileSync(new URL('../src/status-paths.ts', import.meta.url), 'utf8')
+    const match = /POOL_AUTOMATION_JOB_KINDS = \[([^\]]+)\]/.exec(src)
+    if (match === null) throw new Error('POOL_AUTOMATION_JOB_KINDS not found in status-paths.ts')
     return [...(match[1] ?? '').matchAll(/'([a-z]+)'/g)].map(m => m[1] ?? '')
   }
 

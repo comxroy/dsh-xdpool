@@ -50,4 +50,11 @@ describe('定制版的一键更新守卫', () => {
       expect(doc).toContain(marker)
     }
   })
+
+  it('ChannelPoolSection 保留模型目录刷新 RPC、pack 强制签到与今日签到状态接线', () => {
+    const section = readFileSync(new URL('../src/client/ChannelPoolSection.tsx', import.meta.url), 'utf8')
+    expect(section).toContain("callPack('model.refreshCatalog'")
+    expect(section).toContain("callPack('usage.autoCheckin', { force: true })")
+    expect(section).toContain('statuses: laneRegionOf(provider) !== undefined ? laneCheckin : statuses')
+  })
 })

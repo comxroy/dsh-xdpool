@@ -15,6 +15,7 @@
  */
 import { CHANNEL_PACK_RPC_PATH, POOL_CHANNEL_MODELS_PATH, POOL_CHANNELS_PATH } from '../status-paths.ts'
 import type { PoolWebChannel, PoolWebChannelModel } from '../status-paths.ts'
+import { freeBadgeKind } from '../badges.ts'
 import type {
   ChannelAccount,
   ChannelAccountCreated,
@@ -215,17 +216,29 @@ export function accountsFrom(envelope: ChannelRpcEnvelope): ChannelAccount[] {
     const provider = (entry as { provider?: unknown }).provider
     const expiresAt = (entry as { expiresAt?: unknown }).expiresAt
     const refreshable = (entry as { refreshable?: unknown }).refreshable
+    const createdAt = (entry as { createdAt?: unknown }).createdAt
     rows.push({
       id,
       provider: typeof provider === 'string' ? provider : '',
       ...(entry as { nickname?: unknown }).nickname !== undefined
         ? { nickname: String((entry as { nickname?: unknown }).nickname) }
         : {},
+      // 国内版第二个账号只有 label（y#e7f7b1cd）没有 nickname；accountsFrom 过去把它丢掉，
+      // 卡片就只剩一串机器 id。label 是 ChannelAccount 的正式字段，必须跟着走。
+      ...typeof (entry as { label?: unknown }).label === 'string' && (entry as { label: string }).label !== ''
+        ? { label: (entry as { label: string }).label }
+        : {},
       ...(entry as { enabled?: unknown }).enabled !== undefined
         ? { enabled: (entry as { enabled?: unknown }).enabled === true }
         : {},
       ...typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {},
+      ...typeof createdAt === 'number' && Number.isFinite(createdAt) && createdAt > 0 ? { createdAt } : {},
       ...refreshable === true ? { refreshable: true } : {},
+      ...(entry as { credits?: unknown }).credits !== undefined
+        && (entry as { credits?: unknown }).credits !== null
+        && typeof (entry as { credits?: unknown }).credits === 'object'
+        ? { credits: (entry as { credits: NonNullable<ChannelAccount['credits']> }).credits }
+        : {},
     })
   }
   return rows
@@ -260,6 +273,20 @@ export interface ChannelModel {
    * twelve vendors that never published one.
    */
   isFree?: boolean | undefined
+  /**
+   * Relative credit multiplier the upstream published (0 = free).
+   *
+   * The pool lanes carry it in their status document; the pack answers none.
+   * Kept because the free judgement (`freeBadgeKind`) reads it — a zero
+   * multiplier is the honest "free" signal when no badge tag says so.
+   */
+  multiplier?: number | undefined
+  /**
+   * Upstream tags, verbatim. Only the pool lanes send them, and only the CN
+   * gateway writes `badge:限时免费` inside — but that badge is the one fact
+   * `isFree` cannot be derived from the name, so it travels with the row.
+   */
+  tags?: readonly string[] | undefined
   /**
    * The pack has marked this model dead (rate-limited past recovery, usually).
    *
@@ -302,6 +329,12 @@ function modelFrom(value: unknown): ChannelModel | undefined {
   const description = (value as { description?: unknown }).description
   const disabled = (value as { disabled?: unknown }).disabled
   const isFree = (value as { isFree?: unknown }).isFree
+  const multiplier = (value as { multiplier?: unknown }).multiplier
+  const tags = (value as { tags?: unknown }).tags
+  const parsedMultiplier = typeof multiplier === 'number' && Number.isFinite(multiplier) ? multiplier : undefined
+  const parsedTags = Array.isArray(tags)
+    ? tags.filter((tag): tag is string => typeof tag === 'string')
+    : undefined
   const dead = (value as { dead?: unknown }).dead
   const reasoning = (value as { reasoning?: unknown }).reasoning
   return {
@@ -310,7 +343,16 @@ function modelFrom(value: unknown): ChannelModel | undefined {
     // addresses it by — so the id stands in rather than the row vanishing.
     name: typeof name === 'string' && name !== '' ? name : id,
     ...disabled === true ? { disabled: true } : {},
-    ...isFree === true ? { isFree: true } : {},
+    // The upstream's own free claim (Cline's `isFree`, a zero multiplier, a
+    // `badge:限时免费` tag, an `-free` id) outranks the name sniff below, but a
+    // name-only claim still counts — the vendor wrote the price into the name.
+    ...isFree === true || freeBadgeKind({
+      id,
+      ...(parsedMultiplier === undefined ? {} : { multiplier: parsedMultiplier }),
+      ...(parsedTags === undefined ? {} : { tags: parsedTags }),
+    }) !== undefined ? { isFree: true } : {},
+    ...parsedMultiplier !== undefined ? { multiplier: parsedMultiplier } : {},
+    ...parsedTags !== undefined ? { tags: parsedTags } : {},
     ...dead === true ? { dead: true } : {},
     ...reasoning === true ? { reasoning: true } : {},
     ...typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0
@@ -390,8 +432,14 @@ export function modelsFrom(value: unknown): readonly ChannelModel[] {
  * （`Hy3 · x0.00`、`Qwen3.8-Flash · 免费`、`GLM · 限时免费`）。名字里写了免费、
  * 或者倍率是 0，就算免费。规则和卡片上「免费」徽标用的 multiplierTone 一致。
  */
-export function isFreeChannelModel(model: Pick<ChannelModel, 'isFree' | 'name'>): boolean {
+export function isFreeChannelModel(model: Pick<ChannelModel, 'isFree' | 'name' | 'multiplier' | 'tags'>): boolean {
   if (model.isFree === true) return true
+  // 与主池页同一个判定（freeBadgeKind）：badge:限时免费 标签、倍率 0、id 后缀
+  // -free。名字嗅探保留在下面，因为 pack 的目录把价格写进名字时什么都不带。
+  if (freeBadgeKind({
+    ...(model.multiplier === undefined ? {} : { multiplier: model.multiplier }),
+    ...(model.tags === undefined ? {} : { tags: model.tags }),
+  }) !== undefined) return true
   const tag = /[·・]\s*(x\s*[\d.]+(?:\s*→\s*x?[\d.]+)?|免费|限时免费)\s*$/iu.exec(model.name ?? '')?.[1]
   if (tag === undefined) return false
   if (/免费/u.test(tag)) return true
@@ -467,11 +515,19 @@ export interface ChannelBalance {
 export interface ChannelCreditPackage {
   name: string
   unit?: string
-  /** Percent remaining, when the vendor reports it as a percentage. */
+  /**
+   * Percent remaining — ONLY from a producer that reports a percentage.
+   *
+   * The vendored channel pack does not: all twelve of its `remaining` writers are absolute
+   * amounts (`CycleCapacityRemain`, `creditsLimit - used`, `balance.total`, …). Treating those as
+   * a percentage is what printed 1748 / 1900 as 33212 / 1900, so {@link balancePackages} files
+   * pack data under {@link amount} instead and nothing writes `remaining` here except the
+   * percentage-shaped Doubao windows.
+   */
   remaining?: number
   total?: number
   /**
-   * 这一包的额度与到期时间。
+   * 这一包的绝对剩余量与到期时间。
    *
    * 厂商回来的数据里就有（临期提醒要用），但类型上一直没声明 ——
    * `expiring-credits.ts` 读它们时被类型系统挡住。
@@ -511,14 +567,46 @@ export function balancePackages(balance: unknown): readonly ChannelCreditPackage
     const remaining = (entry as { remaining?: unknown }).remaining
     const total = (entry as { total?: unknown }).total
     const unit = (entry as { unit?: unknown }).unit
+    /**
+     * The pack's `remaining` is an absolute figure, so it becomes `amount`.
+     *
+     * An explicit `amount` wins when the vendor sends one; the field is otherwise the same
+     * number under the pack's own name. Emitting it as `remaining` (which the card reads as a
+     * percentage) is the defect this avoids.
+     */
+    const explicitAmount = (entry as { amount?: unknown }).amount
+    const amount = typeof explicitAmount === 'number' && Number.isFinite(explicitAmount)
+      ? explicitAmount
+      : remaining
+    const expiresAt = (entry as { expiresAt?: unknown }).expiresAt
     rows.push({
       name,
-      ...typeof remaining === 'number' && Number.isFinite(remaining) ? { remaining } : {},
+      ...typeof amount === 'number' && Number.isFinite(amount) ? { amount } : {},
       ...typeof total === 'number' && Number.isFinite(total) ? { total } : {},
       ...typeof unit === 'string' && unit !== '' ? { unit } : {},
+      ...typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? { expiresAt } : {},
     })
   }
   return rows
+}
+
+/**
+ * The one figure worth printing for a package, and whether it is absolute or a percentage.
+ *
+ * Kept as a pure function so the "absolute first, percentage only when that is what the producer
+ * said" rule is testable without a DOM: a package that carries `amount` never goes through the
+ * percent arithmetic even when it also has a `total`.
+ */
+export function packageFigures(pkg: ChannelCreditPackage): {
+  amount?: number
+  percent?: number
+  total?: number
+} {
+  const total = typeof pkg.total === 'number' && Number.isFinite(pkg.total) ? pkg.total : undefined
+  const totalPart = total === undefined ? {} : { total }
+  if (typeof pkg.amount === 'number' && Number.isFinite(pkg.amount)) return { amount: pkg.amount, ...totalPart }
+  if (typeof pkg.remaining === 'number' && Number.isFinite(pkg.remaining)) return { percent: pkg.remaining, ...totalPart }
+  return totalPart
 }
 
 export function balancesFrom(envelope: ChannelRpcEnvelope): readonly ChannelBalance[] {

@@ -11,12 +11,12 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { readFile, readdir, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { regionOf, type WorkBuddyRegion } from './upstream.ts'
-import { accountStorePath, isStateFile, loadStoredAccounts, saveStoredAccounts, snapshotDirPath } from './account-store.ts'
+import { accountStorePath, isStateFile, loadStoredAccounts, saveStoredAccounts, snapshotDirPath, withAccountStoreTransaction } from './account-store.ts'
 import {
   encryptedFieldKeyId,
   isEncryptedFieldWrapper,
@@ -365,7 +365,9 @@ export function parseWorkBuddyAuth(
  * app itself is using.
  */
 function isLiveAuthFile(path: string): boolean {
-  return basename(path) === WORKBUDDY_LIVE_FILENAME
+  // 必须真的 stat：只认文件名会让一个被删掉的桌面端登录态继续霸占 compareFreshness
+  // 的 rank 2，把更晚扫到的渠道凭据压住（issue #240）。
+  return basename(path) === WORKBUDDY_LIVE_FILENAME && existsSync(path)
 }
 
 /**
@@ -404,9 +406,11 @@ function isChannelPackSource(path: string): boolean {
  * cleared. The live file stays on top: that is the session the running desktop
  * app is genuinely using right now, and it is newer than anything we mint.
  */
-function compareFreshness(a: WorkBuddyCredential, b: WorkBuddyCredential): number {
+function compareFreshness(a: WorkBuddyCredential, b: WorkBuddyCredential, liveCredentials: ReadonlySet<WorkBuddyCredential>): number {
   const rankOf = (credential: WorkBuddyCredential): number => {
-    if (isLiveAuthFile(credential.sourcePath)) return 2
+    // Only the exact credential parsed in THIS scan is live. A remembered
+    // filename (even one that still exists but contains a different login) is not.
+    if (liveCredentials.has(credential)) return 2
     if (isChannelPackSource(credential.sourcePath)) return 1
     return 0
   }
@@ -422,8 +426,8 @@ function compareFreshness(a: WorkBuddyCredential, b: WorkBuddyCredential): numbe
 }
 
 /** True when `candidate` should replace `incumbent` for the same account. */
-function isFresher(candidate: WorkBuddyCredential, incumbent: WorkBuddyCredential): boolean {
-  return compareFreshness(candidate, incumbent) < 0
+function isFresher(candidate: WorkBuddyCredential, incumbent: WorkBuddyCredential, liveCredentials: ReadonlySet<WorkBuddyCredential>): boolean {
+  return compareFreshness(candidate, incumbent, liveCredentials) < 0
 }
 
 export function workbuddyAccountId(
@@ -728,6 +732,14 @@ export interface AccountPoolOptions {
    * time. The caller passes the plugin's own state path; tests pass a temp file.
    */
   affinityPath?: string
+  /**
+   * Where to mirror the last known credit balance per account.
+   *
+   * Without it the balances live only in memory, so a restart resets them to
+   * "unknown" and `available()` lets reserved accounts through until the first
+   * reading arrives (see the field comment on `creditBalancePath`).
+   */
+  creditBalancePath?: string
   /** Logger for discovery and rotation events. */
   logger?: { info?(...args: unknown[]): void; warn(...args: unknown[]): void; error?(...args: unknown[]): void }
   /** Override the directories scanned (tests). */
@@ -979,6 +991,27 @@ export class WorkBuddyAccountPool {
    */
   private creditBalances = new Map<string, number>()
   /**
+   * Where the last known balances are mirrored, when the host supplies a path.
+   *
+   * The reserve floor is the last line of defence against an account being
+   * drained, and it silently does nothing during the cold-start window when
+   * `creditBalances` is still empty: `available()` keeps an account with no
+   * reading in play, deliberately, so an unprobed pool is not stranded. That
+   * default is right for a pool that has never been measured and wrong for one
+   * measured ten seconds before the process restarted — the pool is then
+   * scheduled straight past the floor the user set.
+   *
+   * Observed 2026-10-30: an account with a 20,000 floor and a real 2,869
+   * balance was picked and drained, because the first request after a restart
+   * arrived before any balance reading existed.
+   *
+   * Mirroring the readings closes that window without changing `available()`'s
+   * semantics: it still sees "known" balances, just ones from the previous run.
+   * The alternative — treating unknown as unusable — would turn a transient
+   * credits-endpoint failure into a full outage.
+   */
+  private creditBalancePath: string | undefined
+  /**
    * Nearest expiry among each account's one-off credit packs, epoch ms.
    *
    * Credit packs are use-it-or-lose-it, so "which account should serve next"
@@ -1033,6 +1066,8 @@ export class WorkBuddyAccountPool {
    */
   private lastUsedAt = new Map<string, number>()
   private refreshInflight = new Map<string, Promise<boolean>>()
+  /** Three-way reconciliation anchor: only advanced after a successful store write. */
+  private persistedCredentials = new Map<string, string>()
   /**
    * Whether `scan()` seeds from and writes back the durable account store.
    *
@@ -1078,6 +1113,8 @@ export class WorkBuddyAccountPool {
     this.storePath = accountStorePath()
     this.affinityPath = options.affinityPath
     if (this.affinityPath !== undefined) this.loadAffinity()
+    this.creditBalancePath = options.creditBalancePath
+    if (this.creditBalancePath !== undefined) this.loadCreditBalances()
   }
 
   /**
@@ -1209,6 +1246,11 @@ export class WorkBuddyAccountPool {
 
   /** Rescan the auth directories and merge newly discovered accounts. */
   async scan(): Promise<WorkBuddyAccount[]> {
+    if (this.persistent) return withAccountStoreTransaction(this.storePath, () => this.scanTransaction())
+    return this.scanTransaction()
+  }
+
+  private async scanTransaction(): Promise<WorkBuddyAccount[]> {
     const found: WorkBuddyCredential[] = []
     const skipped: WorkBuddySkippedFile[] = []
     // The plugin's own data directory is a scan source too: `import` writes
@@ -1328,6 +1370,7 @@ export class WorkBuddyAccountPool {
       }
     }
 
+    const liveCredentials = new Set(found.filter(credential => isLiveAuthFile(credential.sourcePath)))
     const byId = new Map<string, WorkBuddyAccount>()
     // Seed with existing accounts so cooldown state survives a rescan.
     for (const account of this.accounts) byId.set(account.id, account)
@@ -1352,10 +1395,26 @@ export class WorkBuddyAccountPool {
     // accounts first, and the `has` check below means a stored entry can only
     // ADD an account, never overwrite a fresher in-memory credential.
     if (this.persistent) {
-      const stored = await loadStoredAccounts(this.storePath)
+      const stored = await loadStoredAccounts(this.storePath, message => {
+        if (this.logger?.warn !== undefined) this.logger.warn(message)
+        else process.emitWarning(message)
+      })
       for (const entry of stored) {
         if (this.ignoredIds.size > 0 && this.ignoredIds.has(entry.id)) continue
-        if (byId.has(entry.id)) continue
+        const existing = byId.get(entry.id)
+        if (existing !== undefined) {
+          const anchor = this.persistedCredentials.get(entry.id)
+          const memory = JSON.stringify(existing.credential)
+          const disk = JSON.stringify(entry.credential)
+          if (anchor !== undefined && disk !== anchor && memory !== disk) {
+            if (memory !== anchor) throw new Error(`Account store conflict for ${entry.id}; both versions preserved, no write performed`)
+            byId.set(entry.id, { ...existing, credential: entry.credential, label: entry.label,
+              credentialDeadUntilMs: 0 })
+          } else if (anchor === undefined && isFresher(entry.credential, existing.credential, liveCredentials)) {
+            byId.set(entry.id, { ...existing, credential: entry.credential, label: entry.label })
+          }
+          continue
+        }
         byId.set(entry.id, {
           id: entry.id,
           label: entry.label,
@@ -1416,7 +1475,7 @@ export class WorkBuddyAccountPool {
       // Keep whichever credential the app/upstream considers current. The stored
       // expiry alone is not a freshness signal, so this goes through `isFresher`
       // rather than comparing expiry values directly.
-      if (isFresher(credential, existing.credential)) {
+      if (isFresher(credential, existing.credential, liveCredentials)) {
         // A different refresh token means the user signed in again, which is the
         // one thing that revives an account the upstream had rejected. Without
         // this the dead mark would outlive the very fix it is waiting for.
@@ -1436,7 +1495,7 @@ export class WorkBuddyAccountPool {
     // credential, then the newest expiry. `byId` already preserves the order
     // accounts were first discovered, so re-scans do not shuffle the queue.
     const ordered = [...byId.values()]
-    ordered.sort((a, b) => compareFreshness(a.credential, b.credential))
+    ordered.sort((a, b) => compareFreshness(a.credential, b.credential, liveCredentials))
     this.accounts = ordered
     this.lastScanAtMs = Date.now()
     // Fill the deadline readings the pick depends on. Deliberately NOT awaited:
@@ -1471,6 +1530,7 @@ export class WorkBuddyAccountPool {
           )
         }
         await saveStoredAccounts(this.storePath, this.accounts)
+        this.persistedCredentials = new Map(this.accounts.map(account => [account.id, JSON.stringify(account.credential)]))
         this.lastPersistedIds = new Set(this.accounts.map(account => account.id))
       } catch (error: unknown) {
         this.logger?.warn?.('dsh-xdpool: could not persist the account store', error)
@@ -1596,11 +1656,10 @@ export class WorkBuddyAccountPool {
       // reached the floor the user set for it. An account with no reading stays
       // in play (see creditBalances), so an unprobed pool is not stranded.
       //
-      // KNOWN GAP, deliberately not fixed here: on a cold start `creditBalances`
-      // is empty for the same reason `creditExpiry` was, so this floor silently
-      // does not apply until the first reading lands — the same structural bug
-      // as the expiry one, reported as V4 in
-      // `xdpool-fix/EXPIRY-ADVERSARIAL-20261111.md` §3 and tracked separately.
+      // On a cold start `creditBalances` is empty for the same reason
+      // `creditExpiry` was. The mirror (`creditBalancePath`) narrows that
+      // window: a pool measured before a restart starts with the previous
+      // run's readings, so the floor applies from the first pick.
       const reserve = this.creditReserves.get(account.id)
       if (!reserveExempt?.has(account.id) && reserve !== undefined && reserve > 0) {
         const balance = this.creditBalances.get(account.id)
@@ -1617,6 +1676,24 @@ export class WorkBuddyAccountPool {
       if (region !== undefined && regionOf(account.credential.domain) !== region) return false
       return true
     })
+  }
+
+  /**
+   * Whether ANY account can serve this model right now.
+   *
+   * Exposed because the retry loop needs this answer *between* attempts, not
+   * only when it starts one: after penalising the account that just returned
+   * 429, the loop must know whether the next attempt has any chance. Without
+   * it, a per-account rate limit walks the whole pool — each attempt is a
+   * guaranteed 429 that also burns that account's quota for the model, so a
+   * single request can leave every account cooling until the next day.
+   *
+   * `available()` already computes exactly this; it stays private because the
+   * account objects it returns are mutable state the pool owns. This reports
+   * the count only, which is all a caller should act on.
+   */
+  anyAvailable(modelId?: string, region?: WorkBuddyRegion, reserveExempt?: ReadonlySet<string>): boolean {
+    return this.available(Date.now(), modelId, region, reserveExempt).length > 0
   }
 
   /**
@@ -1773,6 +1850,8 @@ export class WorkBuddyAccountPool {
       }
       usable += 1
     }
+    // A blocked sibling cannot make a healthy pool unavailable.
+    if (usable > 0) return { total: inRegion.length, cooling, disabled, dead, reason: 'none' }
     // A rejected sign-in outranks a cooldown: waiting does not fix it.
     if (dead > 0) return { total: inRegion.length, cooling, disabled, dead, reason: 'session_dead' }
     if (cooling > 0) return { total: inRegion.length, cooling, disabled, dead, reason: 'cooling' }
@@ -2217,8 +2296,49 @@ export class WorkBuddyAccountPool {
   noteCredits(accountId: string, balance: number, nearestExpiryMs?: number): void {
     if (!Number.isFinite(balance)) return
     if (!this.accounts.some(account => account.id === accountId)) return
+    const changed = this.creditBalances.get(accountId) !== balance
     this.creditBalances.set(accountId, balance)
     this.noteExpiryReading(accountId, nearestExpiryMs)
+    // Persist only on an actual change: the card polls every couple of minutes
+    // and re-reads the same number, so writing unconditionally would be pure
+    // I/O amplification for a file that never differs.
+    if (changed) this.saveCreditBalances()
+  }
+
+  /**
+   * Restore the balances mirrored by the previous run.
+   *
+   * Best effort by construction: an unreadable or missing file means "first
+   * run", which is exactly the cold start the mirror exists to narrow rather
+   * than to replace — the pool keeps working either way.
+   */
+  private loadCreditBalances(): void {
+    if (this.creditBalancePath === undefined) return
+    try {
+      const raw = JSON.parse(readFileSync(this.creditBalancePath, 'utf8')) as { balances?: unknown }
+      const balances = raw.balances
+      if (typeof balances !== 'object' || balances === null || Array.isArray(balances)) return
+      for (const [id, value] of Object.entries(balances as Record<string, unknown>)) {
+        if (id === '' || typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue
+        this.creditBalances.set(id, value)
+      }
+    } catch { /* first run, or an unreadable file: start empty */ }
+  }
+
+  /** Mirror every known balance, atomically. Never throws. */
+  private saveCreditBalances(): void {
+    const path = this.creditBalancePath
+    if (path === undefined) return
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(
+        `${path}.tmp`,
+        `${JSON.stringify({ version: 1, at: Date.now(), balances: Object.fromEntries(this.creditBalances) }, null, 2)}
+`,
+        'utf8',
+      )
+      renameSync(`${path}.tmp`, path)
+    } catch { /* a stale mirror costs one cold start, never a request */ }
   }
 
   /**

@@ -1,6 +1,10 @@
 # DSH XD Pool
 
 <p align="center">
+  <img src="assets/xdpool-banner.gif" alt="XD Pool 字标扫光动画">
+</p>
+
+<p align="center">
   <a href="https://www.npmjs.com/package/dsh-xdpool"><img src="https://img.shields.io/npm/v/dsh-xdpool?style=flat-square&label=npm&color=cb3837" alt="npm version"></a>
   <a href="https://www.npmjs.com/package/dsh-xdpool"><img src="https://img.shields.io/npm/dm/dsh-xdpool?style=flat-square&label=downloads&color=cb3837" alt="npm downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/XDTrees/dsh-xdpool?style=flat-square" alt="MIT license"></a>
@@ -10,48 +14,28 @@
 ## 这是个人 fork
 
 本仓库 fork 自 [XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)，`origin` 是自己的
-仓库，`upstream` 是原作者。上游发版后合并 `upstream/main`，再重放本仓库 `tools/` 下的补丁脚本
-即可保留定制（脚本幂等）。
+仓库，`upstream` 是原作者。当前基于上游 **v3.0.9**（合入 `3.0.8` / `3.0.9` 全部上游修复）。
+上游发版后合并 `upstream/main`，再重放本仓库 `tools/` 下的补丁脚本即可保留定制（脚本幂等）。
 
 三处定制（详见 [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)）：
 
 - **模型目录刷新真的刷到 pack**：新增 `model.refreshCatalog`，并按真实结果报数 / 报错，
   不再「点了没反应还说已重新读取」。LobsterAI 被服务端临时限制时会直接显示 403 的原因。
-- **积分自动化「立即执行」真的去领**：原来那个按钮跑的是 WorkBuddy 调度器（里面没有
-  CodeArts）。现在走 channel-pack 的 `usage.autoCheckin { force: true }`。
+- **积分自动化「立即执行」真的去领**：WorkBuddy 两条 lane 使用上游按任务运行与全部任务调度；
+  CodeArts 等 pack 渠道走 channel-pack 的 `usage.autoCheckin { force: true }`，并显示上一轮摘要。
 - **思考档位**：Raccoon 按 `model_catalog` 的逐模型能力补到官方六档（`off` + `level_1..5`，
   走顶层 `raccoon_thinking_level`）；CodeArts 实测网关只认两态，故只把「开启 / 关闭」的
   语义写清楚，没有编造多档。
 
-## 更新公告
-
-**3.0.7** — UI 错位修复、一键更新真正生效、代际守卫不再空转。
-
-- 修复账号池页整页错乱：账号卡回到详情列里，只在选中 WorkBuddy 国内版/国际版时显示
-- 修复一键更新「更新了但版本号一直没变」：现在会同步 lockfile 和 node_modules，不再被 DSH 启动时装回旧版
-- pi-ai 代际守卫修正宿主路径，mismatch / aligned / unknown 都会写进启动日志，切 xdpool 模型崩溃时不再毫无线索
-
-**3.0.6** — 账号卡重做。
-
-- 账号池页的账号卡重画成自包含的卡片：昵称、状态徽章（当前使用 / 已停用 / 冷却中）、令牌到期、积分、以及优先/停用/签到/移出池子一排按钮
-- 3.0.4 那一版卡片沿用了旧组件，会挤成一行、互相重叠 —— 已修
-- 撤掉右上角的关闭按钮（宿主的设置面板认不出它，点了没反应）
-
-**3.0.5** — 没登录不再显示模型；写账号表时拒绝「空表覆盖非空表」。
-
-**3.0.4** — 账号卡回到账号池页、模型选择器不再出现两份、登录通道页算上插件池账号。
-
-**3.0.3** — 豆包每个模型用自己的思考档位、全关真的会空、积分自动化「立即执行」。
-
 ## 先加群
 
 <p align="center">
-  <img src="assets/community-qr-wechat.jpg" width="240" alt="微信机器人二维码：扫码添加后发送 XD 拉你进群">
+  <img src="assets/community-qr-wechat.jpg" width="240" height="240" alt="微信机器人二维码：扫码添加后发送 XD 拉你进群">
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="assets/community-qr-qq.jpg" width="240" alt="QQ 群二维码：直接扫码加入 XD 交流群">
+  <img src="assets/community-qr-qq.jpg" width="240" height="240" alt="QQ 群二维码：直接扫码加入 XD 交流群">
   <br>
   <b>左：微信（机器人）</b> —— 扫码添加机器人后<b>发送「XD」</b>，它才会拉你进群；只扫码不加不发是不会有反应的。<br>
-  <b>右：QQ 群</b> —— 直接扫码即可加入，群号 1103463688。
+  <b>右：QQ 群</b> —— 直接扫码即可加入（2 群），群号 1139040898；旧群号 1103463688（已满）。
   <br>
   <sub>两个群都在，哪个方便用哪个。二维码失效了在 <a href="https://github.com/XDTrees/dsh-xdpool/issues">issues</a> 说一声会换新。</sub>
   <br>
@@ -59,7 +43,7 @@
 </p>
 
 <p align="center">
-  <sub>下载量徽章读的是 npm 上 <code>dsh-xdpool</code> 自己的实时统计，不再是改名前的快照。</sub>
+  <sub>觉得这个池子有用？<a href="https://afdian.com/a/XDtrees">在爱发电上支持一下</a>。</sub>
 </p>
 
 [English](./README.en.md) | 中文
@@ -306,6 +290,17 @@ xdpool:
   cooldownMs: 120000
   distribution: sticky
 ```
+
+## 开发文档
+
+给以后改代码的人（包括 AI）画的一幅地图，改功能前先看对应的文档，别靠猜：
+
+- [文档地图](docs/MAP.md) —— 总索引，按「要改什么」找到该读哪份
+- [技术栈与构建](docs/TECH-STACK.md) —— 依赖、构建产物、测试、发布、版本号
+- [系统架构](docs/ARCHITECTURE.md) —— 数据流、两个池、启动顺序、持久化、定时任务
+- [HTTP 接口](docs/API.md) —— 所有路由、请求/响应、副作用、来源校验
+- [前端结构](docs/FRONTEND.md) —— 页面结构、组件、样式来源、界面坑
+- [运维与故障定位](docs/OPERATIONS.md) —— 数据文件、日志、升级回滚、故障矩阵
 
 ## 架构
 

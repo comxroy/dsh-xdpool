@@ -1,6 +1,6 @@
 # 本 fork 的定制点（与上游 XDTrees/dsh-xdpool 的差异）
 
-本仓库是 [XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool) 的 fork。
+本仓库是 [XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool) 的 fork（当前基于上游 **v3.0.9**）。
 上游在 `upstream` remote，本 fork 在 `origin`。
 
 维护方式：**每次上游发版后合并 `upstream/main`**，然后重跑本文件末尾列出的补丁脚本
@@ -22,7 +22,7 @@ LobsterAI 官方客户端里已经有 `qwen-4-max`，插件里看不到；点「
 
 ### 三层原因（都修了）
 
-1. **那条路由刷不到 pack**：`POST /plugins/dsh-xdpool/models/refresh` 走的是本插件自己的
+1. **那条路由刷不到 pack**：`POST /dsh-xdpool/models/refresh`（3.0.9 起由 `/plugins/dsh-xdpool/...` 统一迁到 `/dsh-xdpool/`）走的是本插件自己的
    `seedCatalog()`，它只处理 `cn` / `global` 两个 WorkBuddy 区域。而 CodeArts / LobsterAI /
    Raccoon / TRAE / Loomy 的模型目录缓存活在 `vendor/channel-pack` 的各适配器实例里
    （`remoteModels`），跟这条路由完全没关系。
@@ -79,13 +79,12 @@ LobsterAI 账号被服务端临时限制时，界面现在会直说：
   （不看 `enabled`、不看 `lastDate`，但复用同一个 `inflight` 防并发点击），并在
   `usage.autoCheckin` 处理器最前面加 `force === true` 分支，返回跑完后的 `state()`。
 - `src/client/ChannelPoolSection.tsx`：
-  - 「积分自动化」开关读写 pack 的 `usage.autoCheckin`（原来是 WorkBuddy 的
-    `automation.enabled`）；
-  - 「立即执行」调 `usage.autoCheckin { force: true }`，并把**这一家渠道**的结果
-    （`state.channels` 里 `provider` 匹配的那条）显示出来；
-  - `.policy-hint` 显示 `上一轮（今天）：…`，让「今天已领 / 无签到接口 / 出错」三种
-    「跑了但没领到」的原因可以直接看见；
-  - pack 不可用（被兄弟插件持有 / 尚未挂载）时退回原来的 WorkBuddy 调度器，行为与改动前一致。
+  - 按 `isRegionLane`（WorkBuddy 国内版 / 国际版）与非 WorkBuddy 的 pack 渠道分流：
+    - WorkBuddy 两条 lane 保留上游 `3.0.9` 的按任务运行面板（6 项任务「运行 / 强制重跑」）与底部「立即执行全部任务」（`WorkBuddyScheduler`）；
+    - CodeArts 等 pack 渠道的「积分自动化」开关读写 pack 的 `usage.autoCheckin`，「立即执行」调 `usage.autoCheckin { force: true }`，并刷新余额与今日签到徽章，显示**这一家渠道**的结果（`state.channels` 里 `provider` 匹配的那条）；
+    - `.policy-hint` 显示 `上一轮（今天）：…`，让「今天已领 / 无签到接口 / 出错」三种「跑了但没领到」的原因可以直接看见；
+    - pack 不可用（被兄弟插件持有 / 尚未挂载）时退回原来的 WorkBuddy 调度器，行为与改动前一致。
+  - 修复上游 `3.0.9` 合并残留瑕疵：`perProvider` 返回值原把 `statuses` 写成 `laneCheckin` 导致 `credits.status` 结果被丢弃，且合并缓存时 `previous?.statuses`（空数组 `[]`）会覆盖新结果；现改为 `statuses: laneRegionOf(provider) !== undefined ? laneCheckin : statuses` 及非空优先合并。
 
 ---
 
@@ -188,7 +187,7 @@ node tools/smoke-pack-patches.mjs
 $env:TEMP="D:\xdpool-fork\.tmpbuild"; $env:TMP="D:\xdpool-fork\.tmpbuild"
 node node_modules\tsdown\dist\run.mjs
 
-# 4. 部署到当前 profile（先断言五个补丁标记都在，再把旧产物备份走）
+# 4. 部署到当前 profile（先断言五个补丁标记都在，再把旧产物备份走；同步 package.json、lib/ 与 pack.js）
 node tools/deploy-to-profile.mjs
 
 # 5. 重启 DSH（后端 pack 补丁要重启才生效；前端 bundle 刷新页面即可）

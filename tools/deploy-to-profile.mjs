@@ -10,10 +10,10 @@
  *
  * WHAT IT TOUCHES
  *
- * Only the installed copy's `lib/` and `vendor/channel-pack/pack.js`. Nothing is deleted,
- * nothing outside that one package directory is written, and a timestamped backup of the
- * previous `lib/` + pack.js lands in `--backup` (default `D:\xdpool-backups\<stamp>`) before
- * anything is overwritten.
+ * Only the installed copy's `package.json`, `lib/` and `vendor/channel-pack/pack.js`.
+ * Nothing is deleted, nothing outside that one package directory is written, and a
+ * timestamped backup of the previous `package.json` + `lib/` + pack.js lands in
+ * `--backup` (default `D:\xdpool-backups\<stamp>`) before anything is overwritten.
  *
  * WHAT IT CANNOT DO
  *
@@ -33,6 +33,7 @@ const ROOT = resolve(HERE, '..')
 
 /** The files that make up a deployment, relative to the repository root. */
 const FILES = [
+  'package.json',
   'lib/index.js',
   'lib/index.d.ts',
   'lib/bin.js',

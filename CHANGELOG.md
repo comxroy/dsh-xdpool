@@ -1,6 +1,110 @@
 # Changelog
 本项目的所有重要变更都会记录在此文件。
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+## 定制版（基于 3.0.9）— 合入上游 3.0.8 / 3.0.9 并保留全部定制
+
+- **合入上游 `v3.0.8` 与 `v3.0.9`（`main` `94b324c`）**：
+  - 路由前缀统一为 `/dsh-xdpool/`（修复 DSH 0.2.x 下 404/405）、移除已废弃的 `@deepseek-ai/dsh-client-ui-settings-plugins` 注入；
+  - 会话归属追踪（`sendSessionAffinityHeaders` + `session-route` + `CreditDot` 会话与账号展示）；
+  - 豆包 / Marvis / 超级麦吉（Magicrew）登录修复、CodeArts 保留 `-NNNN` build tag 与网关 `context_window` / 图片多模态、`Loomy`/`Raccoon` 兼容 OpenAI 工具定义、MiniMax `tool-call-delta` 补 `name`；
+  - 账号表并发/恢复、WorkBuddy 按任务自动化面板、分包积分显示口径修正、README 横幅与透明圆角 XD 图标。
+- **完整保留 5 项 `[xdpool-local]` pack 补丁与前端定制**：
+  - 重放 `Raccoon` 六档逐模型思考、`CodeArts` 两态语义标签、`CATALOG_TTL_EMPTY_ENV`、`model.refreshCatalog` + LobsterAI 错误透传、`usage.autoCheckin { force: true }`；
+  - `ChannelPoolSection.tsx` 清晰分流：WorkBuddy 两条 lane（`isRegionLane`）保留按任务运行面板与「立即执行全部任务」，其它 pack 渠道保留全局 `usage.autoCheckin` 开关、「上一轮」摘要与强制执行「立即执行」；
+  - 顺手修复上游 `3.0.9` 在 `ChannelPoolSection.tsx` 中 `statuses: laneCheckin` 丢弃 `credits.status` 查询结果的合并瑕疵（改为 `statuses: laneRegionOf(provider) !== undefined ? laneCheckin : statuses`，且非空新结果不被旧空快照盖掉）；
+  - 顺手修复上游 `3.0.9` 在 `ChannelPoolSection.tsx` 中 `visibleBuckets` 未声明导致的运行时崩溃及 `channel-rpc.ts` 在 `exactOptionalPropertyTypes` 下的严格类型检查错误；
+  - `tools/deploy-to-profile.mjs` 一并同步 `package.json`，让 DSH 0.2.x 读取到正确的版本号与 `dsh.client.inject`。
+
+## 3.0.9 — 热心管理员 cheng1nuo 对屎山版本的修复
+
+这一版以 3.0.8 为底，合入热心管理员 [cheng1nuo](https://github.com/cheng1nuo)
+对屎山版本的修复（#249），并保留 3.0.8 已有的会话归属、渠道登录与自动化面板。
+
+### 合入的修复
+
+- 多账号存储、并发探测与账号恢复相关的稳定性修复。
+- 登录通道与自动化控制面板的交互修复。
+- 插件路由统一使用 `/dsh-xdpool/` 前缀，避免被宿主的 `/plugins/` 静态资源路由截走，
+  状态读取与重新检测不再 404/405。
+- 图片模型选择语义恢复：保存路径把空列表归一为「跟随上游」，目录层仍保留显式全关。
+
+### README 与品牌
+
+- README 顶部加入 XD Pool 扫光横幅 GIF。
+- QQ 群保留 2 群二维码与群号 `1139040898`，并标注旧群号 `1103463688`（已满）。
+- 插件左上角头像换成沿圆角裁切、透明背景的 XD 图标。
+
+## 3.0.8 — 会话归属面板，三个渠道登录修复
+
+### 会话里能看到走的是哪个平台、哪个账号
+
+### 缺的从来不是数据，是「哪个会话」
+
+插件一直在记每次调用走了哪家、用了哪个号（`stats.ts` 的 `UsageCall.channel` /
+`.account`），但记的是**一次请求**：`turnId` 是每次 HTTP 请求现生成的随机串，和 DSH 的
+会话没有一点关系。所以「这一轮是谁服务的」答得出来，「我这个会话现在挂在谁身上」答不出来
+—— 而用户问的正是后一个问题。
+
+会话身份其实一直存在：`GenerateOptions.sessionId` 就是 DSH 的 Session id，agent-loop
+在每一步都带上它。断在中间那一跳：我们的模型描述符没开 `sendSessionAffinityHeaders`，
+pi-ai 的 `detectCompat` 对任何它不认识的端点默认关掉这个开关，而我们的端点是自己家的
+`127.0.0.1` —— 于是会话 id 在第一条请求上就被静默丢掉了。
+
+### 现在的做法
+
+- `adapter.ts`：三条池车道的模型描述符统一带上 `sendSessionAffinityHeaders: true` 与
+  `sessionAffinityFormat: 'openai'`。pi-ai 会把 `sessionId` 变成 `x-session-affinity` /
+  `x-client-request-id` 头。这个开关在 0.85.1 和 1.x 两代 pi-ai 上都在（两代都实测过），
+  所以不把插件钉死在某一个宿主版本上。选 `openai` 而不是 `openrouter`：后者发的是
+  `x-session-id`，这条链路上没有人读它。
+- `session-route.ts`：一本有上限的「会话 → 归属」表（LRU，200 条）。只存 id、渠道、
+  地区、模型 id、账号名、时间戳 —— 没有提示词、没有正文、没有 token 数。记满之后淘汰最久
+  没被确认的那条，被挤掉的会话下次调用时会重新填上。
+- `shim.ts`：读头（三个名字都认，因为写哪个取决于宿主打的 pi-ai 代际），在**确认应答**
+  之后记账 —— 不是选中账号的那一刻。这一点很要紧：池子先挑到一个 429 的号、再换到好号时，
+  读者要看到的是真正答话的那一个；把候选号写进账本等于在面板上点名一个用户压根没跑过的账号。
+  三条车道各自记自己能回答的部分：池车道带账号名；聚合车道只有用户自己的 key，写厂商 id；
+  扫码渠道的号由宿主适配器自选、不回传，留空比编一个名字诚实。
+- `channel-lane.ts`：补上 `sessionId`。这条车道是从 OpenAI body 手工重建请求的，每个宿主
+  字段都得自己接一遍 —— 不补这一行，一半模型（所有扫码登录渠道）永远显示不出归属。
+- `POST /plugins/dsh-xdpool/session?sessionId=` → `session-route-handler.ts`。单开会话
+  路由而不是给用量账本加个查询参数：读取频次不同（角标每次换模型都要读，账本是用户主动点开），
+  形状也不同（这里一条记录，账本是一份多表文档）。GET、只信本机 origin、`no-store`
+  —— 缓存命中的轮询会把上一个会话的归属画到当前聊天旁边，比不显示更糟。
+- `CreditDot.tsx`：面板里多两行「本会话走 / 本会话账号」。会话 id 由 slot 框架给出：
+  `conversation.composer.dock` 声明为 `scope: 'session'`，`sessionId` 本来就是它的标准 prop，
+  不需要像 `readSelectedCaption()` 那样去扒 DOM。钱的事（余额、倍率、今日用量）和这个
+  是两回事：那几行是按模型名猜出来的，这两行是服务端记下来的事实。
+
+### 三个渠道的登录修复（对照 magpie 已装插件的实测）
+
+豆包、marvis、超级麦吉三个渠道在 magpie 里都能登录成功，xdpool 这边不行。逐个查下来各自
+断在一处：
+
+- **超级麦吉（magicrew）**：现在的 letsmagic 前端把登录态写在 `MAGIC:user:` 前缀键里
+  （2026-11-04 取证：leveldb 里 31 条记录全是前缀形态），而读取只认裸键 ⇒ CDP 读到的
+  永远是空，浏览器登录必然超时。现在两个键集都读，且**配对回退、绝不混搭** —— 裸 jwt
+  × 前缀 org 在上游是 HTTP 200 + code:403，看着合法、之后每次调用都失败。
+- **marvis**：cookie 路径不再接受没有 `refreshtoken` 的会话 —— 没有它这个号到期即死、
+  且到期前没有任何信号，宁可当场让用户重走一遍。兜底有效期也按登录类型给：QQ 30 天、
+  微信 2 小时（实测），不再一律猜 30 天 —— 微信账号会被高估 28 天。
+- **豆包**：窗口打开后自动点「登录」按钮弹出二维码（移植 magpie 的做法）。豆包的按钮
+  处理器挂在 `pointerdown`/`mousedown` 上，普通 `.click()` 只发 `click`、触发不了；
+  走两级策略：浏览器进程派发的受信任鼠标事件（`Input.dispatchMouseEvent`），按钮盒子
+  拿不到时退化成合成事件序列。顺手修掉 `clearSignInCookiesInWindow` 引用不存在常量
+  `DEBUG_PORT` 的潜伏 bug（死会话清除路径一执行就是 ReferenceError）。
+
+### 顺手修掉的老毛病
+
+`sticky` 原来用「第一条 user 消息的 sha256」当会话身份（`shim.ts` 的 `conversationKeyOf`），
+注释里自己承认「两条开头相同的会话会共用一个账号」是已知瑕疵。现在有了真正的 Session id，
+这个猜测可以退休了 —— 跨重启仍然稳定，因为 Session id 在会话日志里是持久的。
+
+### 不变的东西
+
+- 没有会话头的调用方（局域网客户端、curl、还没带亲和头的宿主代际）行为完全不变，
+  只是不记账 —— 一个为面板而加的功能不能改变请求本身的行为。
+- 表是内存的，重启后从空开始。它回答的是「现在」，不是「历史」；历史在用量账本里。
 
 ## 定制版（基于 3.0.7）— 目录刷新、签到立即执行、思考档位
 
