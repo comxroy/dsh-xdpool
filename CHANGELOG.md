@@ -1,8 +1,9 @@
 # Changelog
 本项目的所有重要变更都会记录在此文件。
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
-## 定制版（基于 3.0.9）— 合入上游 3.0.8 / 3.0.9 并保留全部定制
+## 定制版（基于 3.1.10）— 合入上游 3.0.8 / 3.0.9 / 3.1.10 并保留全部定制
 
+- **合入上游 `v3.1.10`（`main` `e891692`）**：渠道页「一键全部领取」、原生额度指示器与设置开关、按账号积分明细；CI/release-please 调整与版本号 3.1.10。
 - **合入上游 `v3.0.8` 与 `v3.0.9`（`main` `94b324c`）**：
   - 路由前缀统一为 `/dsh-xdpool/`（修复 DSH 0.2.x 下 404/405）、移除已废弃的 `@deepseek-ai/dsh-client-ui-settings-plugins` 注入；
   - 会话归属追踪（`sendSessionAffinityHeaders` + `session-route` + `CreditDot` 会话与账号展示）；
@@ -14,6 +15,25 @@
   - 顺手修复上游 `3.0.9` 在 `ChannelPoolSection.tsx` 中 `statuses: laneCheckin` 丢弃 `credits.status` 查询结果的合并瑕疵（改为 `statuses: laneRegionOf(provider) !== undefined ? laneCheckin : statuses`，且非空新结果不被旧空快照盖掉）；
   - 顺手修复上游 `3.0.9` 在 `ChannelPoolSection.tsx` 中 `visibleBuckets` 未声明导致的运行时崩溃及 `channel-rpc.ts` 在 `exactOptionalPropertyTypes` 下的严格类型检查错误；
   - `tools/deploy-to-profile.mjs` 一并同步 `package.json`，让 DSH 0.2.x 读取到正确的版本号与 `dsh.client.inject`。
+
+## 3.1.10 — 一键全部领取
+
+### 渠道页右上角新增「一键全部领取」
+
+对着多家渠道挨个点领取太累。这一版在渠道详情的标题动作区加了一个按钮，
+一次把当前渠道下所有能领的积分全部领完：
+
+- 参与范围：有账号的渠道，且支持 pack claim、自有签到路由或豆包自动化之一；
+  自有签到路由优先于 pack claim。
+- 顺序执行、逐个显示进度，结束后汇总「新领取 / 已是今日已领 / 失败」三项，
+  失败项列出渠道与原因。
+- 纯逻辑（`claimTargetsOf` / `summarizeClaimRun`）抽在 `src/client/claim-all.ts`，
+  `tests/claim-all.test.ts` 覆盖参与判定与汇总计数。
+
+### 其他
+
+- 左上角头像与 XD 图标统一为不透明白色字母版。
+- 交流群弹窗同步新的 QQ 群二维码。
 
 ## 3.0.9 — 热心管理员 cheng1nuo 对屎山版本的修复
 

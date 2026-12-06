@@ -1,6 +1,6 @@
 # 本 fork 的定制点（与上游 XDTrees/dsh-xdpool 的差异）
 
-本仓库是 [XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool) 的 fork（当前基于上游 **v3.0.9**）。
+本仓库是 [XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool) 的 fork（当前基于上游 **v3.1.10**）。
 上游在 `upstream` remote，本 fork 在 `origin`。
 
 维护方式：**每次上游发版后合并 `upstream/main`**，然后重跑本文件末尾列出的补丁脚本
