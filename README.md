@@ -14,7 +14,7 @@
 ## 这是个人 fork
 
 本仓库 fork 自 [XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)，`origin` 是自己的
-仓库，`upstream` 是原作者。当前基于上游 **v3.1.10**（合入 `3.0.8` / `3.0.9` / `3.1.10` 全部上游修复）。
+仓库，`upstream` 是原作者。当前基于上游 **v3.2.0**（合入 `3.0.8` / `3.0.9` / `3.1.10` / `3.2.0` 全部上游更新）。
 上游发版后合并 `upstream/main`，再重放本仓库 `tools/` 下的补丁脚本即可保留定制（脚本幂等）。
 
 三处定制（详见 [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)）：
