@@ -155,16 +155,46 @@ raccoonThinkingLevels = ['off', 'level_1', 'level_2', 'level_3', 'level_4', 'lev
 
 ---
 
+## 三点五、Raccoon 429 频控与 200108 / 200109 账号风控加固
+
+### 症状与根因（逆向商汤小浣熊 v1.2.9 + `box-agent-acp` v1.0.6 + DSH 会话日志实证）
+
+在 DSH 跑长任务时，Raccoon 供应商容易先后遇到：
+
+1. **HTTP 429 频控（`code: 200103` / `200110`）**；
+2. **账号风控（`code: 200108`「系统检测到当前账号存在异常调用，模型调用功能已暂时受限」，乃至 `code: 200109`「检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除」）**。
+
+对照本地官方桌面端（`C:\Program Files\@raccoonoffice-desktop\resources\app.asar` + `box-agent-acp.exe` PYZ 字节码）发现四层根因：
+
+1. **请求头严重偏离官方客户端**：原 `RaccoonAdapter.stream()` 只发 6 个裸头，既没有 `User-Agent`（Node undici 默认发 `User-Agent: node`），也缺少官方 `box-agent-acp` 每轮必带的 `x-client-name`（`@raccoon/office-desktop`）、含架构的 `x-client-platform`（`desktop-windows-x64`）、`x-client-version`（`v1.2.9`）、`x-client-os-version`、`x-client-channel: official`、`x-client-device-id`，以及 `X-RACCOON-Session-ID`（`acp-v1-<base64(uuid)>`）、`X-RACCOON-Turn-ID`、`X-RACCOON-Title`、`X-RACCOON-Call-Kind` 和 Python `AsyncOpenAI/Python 2.8.0` / `X-Stainless-*` 头；并且个人账号多发了空 `X-Org-Code: ""` 与 `X-Raccoon-Language`，请求体漏发 `stream_options: { include_usage: true }`。
+2. **缺少单号并发与间隔节流**：DSH 在主轮发起 5ms 后并发发 `session/title-llm-request`，长工具循环会在 43 秒内连发 14 次请求，触发滑动窗口限流与异常频率检测。
+3. **429 无冷静退避且对 200108/200109 疯狂重试**：官方 `box-agent-acp` 对瞬时 429 内部做指数退避吸收（用户几乎感知不到），并把 `200109` 显式标为 `x-should-retry: false` 禁止重试；而原 `pack.js` 把所有 429（包括 `200108`/`200109`）原样抛成 `RATE_LIMIT`，触发 DSH 宿主 18 秒内连续重试 5 次，把软风控直接打成几小时硬封。
+4. **完全没有多账号故障切换与账号级冷却**：即使账号池配了多个 Raccoon 账号，命中 429/200108/200109 也不会切号或写冷却；401 续期固定刷第一个账号，非鉴权 403 也会盲目打 `/refresh`。
+
+### 改法（`tools/patch-pack-raccoon-hardening.mjs`）
+
+- **官方 v1.2.9 协议头对齐**：自动从本机 `app.asar` 读取已装桌面端版本（兜底 `1.2.9`，支持 `DSH_RACCOON_CLIENT_VERSION` 覆盖）与 `%APPDATA%\office-raccoon\desktop-device-identity.json` 的真实 `clientDeviceId`；chat 请求发送完整官方 `x-client-*`、`X-RACCOON-Session-ID / Turn-ID / Title / Call-Kind`、`AsyncOpenAI/Python 2.8.0` + `X-Stainless-*` 及 `stream_options: { include_usage: true }`；个人账号省略 `X-Org-Code`；非 chat 接口（`model_catalog` / `refresh` / 积分 / `user_info`）同步对齐 `requestHeaders.js`。
+- **会话亲和（Route B / Route A）**：参照 `dsh-connect-workbuddy`，优先对宿主 `options.sessionId` 做域隔离 SHA-256 派生 v4 UUID 并封装成官方 `acp-v1-<base64(uuid)>`（真值不外发），无 `sessionId` 时退回请求前缀哈希；`Turn-ID` 按用户轮次计数。
+- **单号节流器（`RaccoonAccountPacer`）**：按账号默认最小发包间隔 `1500ms`（+ 随机抖动 `0~350ms`，可用 `DSH_RACCOON_MIN_INTERVAL_MS` 调整）与最大并发 `2`（`DSH_RACCOON_MAX_CONCURRENCY`），消除标题请求与主对话 5ms 碰撞和极速连发。
+- **四码分流、多号切换与冷却**：
+  - `200109`：0 次本号重试，记账号级 2 小时冷却并立即切号；全号受限时抛不可重试 `PERMISSION_DENIED`；
+  - `200108`：0 次本号轰炸，记账号级 15 分钟冷却并立即切号；全号受限时抛不可重试 `QUOTA_EXCEEDED`；
+  - `200103` / `200110` / 通用 429：有备用号则冷却当前号 30s 并立刻切号；无备用号则在适配器内按 `Retry-After` 或 `3s → 7s → 15s`（+抖动）冷静退避重试 3 次，仍失败再携带 `providerRetryAfterMs ≥ 15s` 上抛；
+  - `401` / `200003` 按具体账号定向续期，非鉴权 `403`（如 `200202`）不再无效打 `/refresh`。
+
+---
+
 ## 四、改完怎么重新应用 / 怎么发版
 
 ### 补丁标记
 
-五个补丁各自在 `vendor/channel-pack/pack.js` 里留一个标记。部署脚本会先检查这五个标记
+六个补丁各自在 `vendor/channel-pack/pack.js` 里留一个标记。部署脚本会先检查这六个标记
 全在，缺任何一个就拒绝安装（否则等于把上游原版装回去，界面上看不出来）：
 
 | 标记 | 补丁脚本 | 做什么 |
 | --- | --- | --- |
 | `[xdpool-local] RACCOON_THINKING_LEVELS` | `patch-pack-raccoon-thinking-levels.mjs` | Raccoon 逐模型六档 |
+| `[xdpool-local] RACCOON_CLIENT_HARDENING` | `patch-pack-raccoon-hardening.mjs` | Raccoon 官方 v1.2.9 协议头对齐、节流、429 退避、200108/200109 风控隔离与多号切换 |
 | `[xdpool-local] CODEARTS_EFFORT_LABELS` | `patch-pack-codearts-effort-labels.mjs` | CodeArts 两档的语义化标签 |
 | `[xdpool-local] CATALOG_REFRESH_RPC` | `patch-pack-catalog-refresh.mjs` | `model.refreshCatalog` RPC + 失败原因 |
 | `[xdpool-local] AUTO_CHECKIN_RUN_NOW` | `patch-pack-checkin-run-now.mjs` | `runNow()` + `force` 分支 |
@@ -175,23 +205,30 @@ raccoonThinkingLevels = ['off', 'level_1', 'level_2', 'level_3', 'level_4', 'lev
 ```powershell
 # 1. 重放 pack 补丁（幂等）
 node tools/patch-pack-raccoon-thinking-levels.mjs
+node tools/patch-pack-raccoon-hardening.mjs
 node tools/patch-pack-codearts-effort-labels.mjs
 node tools/patch-pack-catalog-ttl.mjs
 node tools/patch-pack-catalog-refresh.mjs
 node tools/patch-pack-checkin-run-now.mjs
 
-# 2. 自检（51 项，覆盖上面每个补丁的行为）
+# 2. 自检（81 项，覆盖上面每个补丁的行为）
 node tools/smoke-pack-patches.mjs
 
 # 3. 构建（仓库路径不能含中文，否则 rolldown-plugin-dts 写临时目录失败）
 $env:TEMP="D:\xdpool-fork\.tmpbuild"; $env:TMP="D:\xdpool-fork\.tmpbuild"
 node node_modules\tsdown\dist\run.mjs
 
-# 4. 部署到当前 profile（先断言五个补丁标记都在，再把旧产物备份走；同步 package.json、lib/ 与 pack.js）
+# 4. 部署到当前 profile（先断言六个补丁标记都在，断开硬链接后同步 file: 本地目录与 node_modules）
 node tools/deploy-to-profile.mjs
 
 # 5. 重启 DSH（后端 pack 补丁要重启才生效；前端 bundle 刷新页面即可）
 ```
+
+> **防回退说明**：`~/.dsh/profiles/desktop/package.json` 中的 `dsh-xdpool` 必须指向本地
+> `file:<用户目录>/.dsh/plugins/dsh-xdpool`（而非固定 npm 版本号如 `"3.0.7"`），
+> 否则安装/更新任意其他插件触发 `pnpm install` 时，`pnpm` 会把 `node_modules/dsh-xdpool`
+> 静默覆盖回旧版 npm 包并抹掉全部本地补丁。`deploy-to-profile.mjs` 会自动同步该 `file:`
+> 目录与 `node_modules/dsh-xdpool`，并在复制前先断开 pnpm store 硬链接。
 
 ### 关于「一键更新」
 

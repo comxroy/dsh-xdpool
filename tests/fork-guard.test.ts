@@ -37,11 +37,12 @@ describe('定制版的一键更新守卫', () => {
     expect(panel).toContain('tools/patch-pack-*.mjs')
   })
 
-  it('守护注释指向的文档真的在仓库里，且五个补丁标记齐全', () => {
+  it('守护注释指向的文档真的在仓库里，且六个补丁标记齐全', () => {
     const doc = readFileSync(new URL('../CUSTOMIZATIONS.md', import.meta.url), 'utf8')
     expect(doc).toContain('upstream')
     for (const marker of [
       'RACCOON_THINKING_LEVELS',
+      'RACCOON_CLIENT_HARDENING',
       'CODEARTS_EFFORT_LABELS',
       'CATALOG_REFRESH_RPC',
       'AUTO_CHECKIN_RUN_NOW',
