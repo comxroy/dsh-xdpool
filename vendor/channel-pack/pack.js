@@ -61670,6 +61670,8 @@ function createAutoCheckin(deps) {
   let running2 = false;
   let inflight = null;
   let pending = null;
+  // [xdpool-local] AUTO_CHECKIN_DAILY_TIMER
+  let dailyTimer = null;
   const today = () => utc8DateString(now());
   function state() {
     return {
@@ -61739,8 +61741,20 @@ function createAutoCheckin(deps) {
       channels.push({ provider, text: describeChannel(summary) });
     }
     if (!shouldMarkToday(totals)) {
+      doc = {
+        ...doc,
+        lastResult: describeRun(totals),
+        lastAt: now(),
+        channels,
+        dismissedRunAt: 0
+      };
+      try {
+        await deps.store.save(doc);
+      } catch (error) {
+        deps.warn?.(`[channel-pack] 自动签到未达标结果写入失败: ${String(error)}`);
+      }
       deps.warn?.(
-        `[channel-pack] \u81EA\u52A8\u7B7E\u5230\u672A\u8BB0\u5165\u4ECA\u65E5\uFF08\u4E0B\u6B21\u542F\u52A8\u4F1A\u91CD\u8BD5\uFF09\uFF1A${describeRun(totals)}`
+        `[channel-pack] \u81EA\u52A8\u7B7E\u5230\u672A\u8BB0\u5165\u4ECA\u65E5\uFF08\u4E0B\u6B21\u5DE1\u68C0\u6216\u542F\u52A8\u4F1A\u91CD\u8BD5\uFF09\uFF1A${describeRun(totals)}`
       );
       return;
     }
@@ -61812,6 +61826,12 @@ function createAutoCheckin(deps) {
       return state();
     },
     start() {
+      const intervalMs = deps.intervalMs ?? 30 * 60 * 1e3;
+      if (dailyTimer === null && intervalMs > 0) {
+        dailyTimer = (deps.scheduleInterval ?? defaultInterval)(() => {
+          void runIfDue();
+        }, intervalMs);
+      }
       if (pending !== null) return;
       const ms = deps.delayMs ?? autoCheckinDelayMs();
       const fire = () => {
@@ -61837,6 +61857,8 @@ function createAutoCheckin(deps) {
     stop() {
       pending?.cancel();
       pending = null;
+      dailyTimer?.cancel();
+      dailyTimer = null;
     }
   };
 }
@@ -61844,6 +61866,11 @@ function defaultSchedule(fn, ms) {
   const timer = setTimeout(fn, ms);
   timer.unref?.();
   return { cancel: () => clearTimeout(timer) };
+}
+function defaultInterval(fn, ms) {
+  const timer = setInterval(fn, ms);
+  timer.unref?.();
+  return { cancel: () => clearInterval(timer) };
 }
 
 // vendor/channel-pack/src/channel-pack-rpc.ts

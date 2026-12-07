@@ -46,7 +46,8 @@ body[data-dsh-claude-style] .dsm-xdpool-dotwrap{margin:0 6px 0 0}
 .dsm-xdpool-dotlabel-tag{flex:none;font-size:10px;line-height:14px;font-weight:600;opacity:.92}
 
 /* ── Compact card popover (inspired by dsh-magpie-usage) ──────────────────── */
-.dsm-xdpool-dotpanel{--xdp-ok:#34d399;--xdp-low:#f59e0b;--xdp-err:#f87171;--xdp-brand:#6366f1;--xdp-muted:var(--dsw-alias-label-tertiary,#8a90a0);--xdp-surface:color-mix(in srgb, var(--dsw-alias-bg-layer-2,#18181b) 95%, transparent);--xdp-card:rgb(255 255 255 / 4%);--xdp-card-sub:rgb(255 255 255 / 2.5%);--xdp-line:rgb(255 255 255 / 10%);--xdp-line-sub:rgb(255 255 255 / 6%);position:fixed;z-index:80;width:min(344px,calc(100vw - 24px));max-height:min(490px,calc(100vh - 72px));display:flex;flex-direction:column;gap:10px;padding:12px 13px;border-radius:12px;border:1px solid var(--xdp-line);background:var(--xdp-surface);color:var(--dsw-alias-label-primary,#f4f4f5);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);box-shadow:0 22px 44px rgb(0 0 0 / 56%),0 0 0 1px rgb(255 255 255 / 5%);overflow-y:auto;box-sizing:border-box;animation:dsm-xdpool-dotpanel-in .14s cubic-bezier(.16,1,.3,1)}
+.dsm-xdpool-dotpanel{--xdp-ok:#34d399;--xdp-low:#f59e0b;--xdp-err:#f87171;--xdp-brand:#6366f1;--xdp-muted:var(--dsw-alias-label-tertiary,#8a90a0);--xdp-surface:color-mix(in srgb, var(--dsw-alias-bg-layer-2,#18181b) 95%, transparent);--xdp-card:rgb(255 255 255 / 4%);--xdp-card-sub:rgb(255 255 255 / 2.5%);--xdp-line:rgb(255 255 255 / 10%);--xdp-line-sub:rgb(255 255 255 / 6%);position:fixed;z-index:80;width:min(344px,calc(100vw - 24px));max-height:min(600px,calc(100vh - 72px));display:flex;flex-direction:column;gap:10px;padding:12px 13px;border-radius:12px;border:1px solid var(--xdp-line);background:var(--xdp-surface);color:var(--dsw-alias-label-primary,#f4f4f5);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);box-shadow:0 22px 44px rgb(0 0 0 / 56%),0 0 0 1px rgb(255 255 255 / 5%);overflow-y:auto;box-sizing:border-box;animation:dsm-xdpool-dotpanel-in .14s cubic-bezier(.16,1,.3,1)}
+.dsm-xdpool-dotpanel>*{flex-shrink:0}
 .dsm-xdpool-dotpanel::-webkit-scrollbar{width:5px;height:5px}
 .dsm-xdpool-dotpanel::-webkit-scrollbar-track{background:transparent}
 .dsm-xdpool-dotpanel::-webkit-scrollbar-thumb{background:rgb(128 128 128 / 32%);border-radius:3px}
@@ -109,13 +110,13 @@ body[data-dsh-claude-style] .dsm-xdpool-dotwrap{margin:0 6px 0 0}
 .dsm-xdpool-dotstat-v[data-accent='ok']{color:var(--xdp-ok)}
 
 /* Same-channel accounts list (compact cards with 1-click switch/pin, independently scrollable for many accounts) */
-.dsm-xdpool-dotaccts{display:flex;flex-direction:column;gap:6px;min-height:0}
+.dsm-xdpool-dotaccts{display:flex;flex-direction:column;gap:6px;flex:none}
 .dsm-xdpool-dotaccts-head{display:flex;align-items:center;justify-content:space-between;font-size:10.5px;color:var(--dsw-alias-label-tertiary,#71717a);padding:0 1px;flex:none}
 .dsm-xdpool-dotaccts-list{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;padding-right:2px}
 .dsm-xdpool-dotaccts-list::-webkit-scrollbar{width:4px;height:4px}
 .dsm-xdpool-dotaccts-list::-webkit-scrollbar-track{background:transparent}
 .dsm-xdpool-dotaccts-list::-webkit-scrollbar-thumb{background:rgb(128 128 128 / 32%);border-radius:3px}
-.dsm-xdpool-dotacct{display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:8px;background:var(--xdp-card);border:1px solid var(--xdp-line-sub);transition:border-color .15s ease,background-color .15s ease}
+.dsm-xdpool-dotacct{display:flex;flex-direction:column;gap:5px;flex:none;padding:7px 9px;border-radius:8px;background:var(--xdp-card);border:1px solid var(--xdp-line-sub);transition:border-color .15s ease,background-color .15s ease}
 .dsm-xdpool-dotacct[data-active='true']{border-color:color-mix(in srgb, var(--xdp-ok) 45%, transparent);background:color-mix(in srgb, var(--xdp-ok) 6%, var(--xdp-card))}
 .dsm-xdpool-dotacct-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
 .dsm-xdpool-dotacct-name{font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-primary,#f4f4f5);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}

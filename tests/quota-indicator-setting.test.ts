@@ -5,14 +5,26 @@ vi.mock('react-dom', () => ({ createPortal: (node: unknown) => node }))
 
 import {
   QUOTA_INDICATOR_FIELD,
+  buildPromotedOrder,
   formatExpiryShort,
   formatResetDuration,
+  markPrimaryPackAccount,
   nearestCooldownUntil,
   normalizeProviderId,
+  parseModelDisplayCaption,
   readQuotaIndicator,
+  resolveAuthoritativeProviderId,
   resolveQuotaTone,
   splitCreditPackages,
 } from '../src/client/quota-indicator.ts'
+import {
+  accountItemsFromPack,
+  modelKey,
+  pickLane,
+  readDirectorySelection,
+  sameModel,
+} from '../src/client/CreditDot.tsx'
+import { installPackRpc, promotePackAccount } from '../src/client/channel-rpc.ts'
 import { apply, type WorkBuddyClientContext } from '../src/client/index.tsx'
 
 const indexSrc = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
@@ -287,5 +299,192 @@ describe('schema, UI switch, locales, and styling guardrails', () => {
     expect(dotSrc).toContain('data-tone={tone}')
     expect(cssRulesOnly).not.toMatch(/infinite/iu)
     expect(cssRulesOnly).toContain('.dsm-xdpool-dotpanel .dsm-xdpool-dotroute')
+    // Regression guard: .dsm-xdpool-dotaccts must NOT shrink to ~20px inside the flex panel
+    expect(cssRulesOnly).toContain('.dsm-xdpool-dotpanel>*{flex-shrink:0}')
+    expect(cssRulesOnly).toContain('.dsm-xdpool-dotaccts{display:flex;flex-direction:column;gap:6px;flex:none}')
+  })
+})
+
+describe('authoritative provider resolution & pack account switching', () => {
+  const makeLane = (id: string, name: string, total: number, models: { id: string; name: string }[], accounts = 1) => ({
+    id,
+    name,
+    total,
+    unit: '积分',
+    metered: true,
+    accounts,
+    accountItems: [],
+    spent: 0,
+    tokensToday: 0,
+    served: false,
+    models,
+  })
+
+  it('never confuses Raccoon and Loomy when both publish DeepSeek-V4.1-Flash-1017', () => {
+    const raccoon = makeLane('raccoon', 'Raccoon', 14681, [
+      { id: 'sn-deepseek-v4-1-flash-1017', name: 'DeepSeek-V4.1-Flash-1017 · x0.25' },
+    ], 2)
+    const loomy = makeLane('loomy', 'Loomy', 10000, [
+      { id: 'deepseek-v4.1-flash-1017', name: 'DeepSeek-V4.1-Flash-1017 · x0.25' },
+    ], 1)
+    const trae = makeLane('trae', 'TRAE', 1663, [
+      { id: 'deepseek-v4.1-flash-1017', name: 'DeepSeek-V4.1-Flash-1017 · x0.5' },
+    ], 1)
+    const lanes = new Map([
+      ['raccoon', raccoon],
+      ['loomy', loomy],
+      ['trae', trae],
+    ])
+    // Even if Loomy was the most recently called AND busiest today:
+    const raw = {
+      status: undefined,
+      spendChannels: [{ channel: 'loomy', credits: 50, requests: 20, tokens: 100_000 }],
+      spendRows: [{ channel: 'loomy', model: 'deepseek-v4.1-flash-1017', requests: 20 }],
+      usage: [{ channel: 'loomy', region: '', model: 'deepseek-v4.1-flash-1017', at: Date.now() }],
+    }
+
+    // Selecting Raccoon MUST resolve to Raccoon, with Loomy & TRAE in candidates
+    const pickRaccoon = pickLane('DeepSeek-V4.1-Flash-1017', 0.25, raw, lanes, {
+      provider: 'raccoon',
+      modelId: 'sn-deepseek-v4-1-flash-1017',
+      model: 'DeepSeek-V4.1-Flash-1017',
+      multiplier: 0.25,
+    })
+    expect(pickRaccoon.lane?.id).toBe('raccoon')
+    expect(pickRaccoon.why).toBe('当前选择')
+    expect(pickRaccoon.candidates.map(c => c.id)).toContain('loomy')
+    expect(pickRaccoon.candidates.map(c => c.id)).toContain('trae')
+
+    // Selecting Loomy MUST resolve to Loomy, NOT Raccoon (even though Raccoon has more credits!)
+    const pickLoomy = pickLane('DeepSeek-V4.1-Flash-1017', 0.25, raw, lanes, {
+      provider: 'loomy',
+      modelId: 'deepseek-v4.1-flash-1017',
+      model: 'DeepSeek-V4.1-Flash-1017',
+      multiplier: 0.25,
+    })
+    expect(pickLoomy.lane?.id).toBe('loomy')
+    expect(pickLoomy.why).toBe('当前选择')
+    expect(pickLoomy.candidates.map(c => c.id)).toContain('raccoon')
+  })
+
+  it('synthesizes registered pack lane on cold start and isolates external providers', () => {
+    const emptyLanes = new Map()
+    const raw = {
+      status: undefined,
+      spendChannels: [],
+      spendRows: [{ channel: 'loomy', model: 'deepseek-v4.1-flash-1017', requests: 5 }],
+      usage: [],
+    }
+    const coldRaccoon = pickLane('DeepSeek-V4.1-Flash-1017', 0.25, raw, emptyLanes, {
+      provider: 'raccoon',
+      modelId: 'sn-deepseek-v4-1-flash-1017',
+      model: 'DeepSeek-V4.1-Flash-1017',
+      multiplier: 0.25,
+    })
+    expect(coldRaccoon.lane?.id).toBe('raccoon')
+    expect(coldRaccoon.lane?.metered).toBe(true)
+
+    const official = pickLane('DeepSeek-V4.1-Flash-1017', undefined, raw, emptyLanes, {
+      provider: 'deepseek-account',
+      providerName: 'DeepSeek 账号',
+      modelId: 'deepseek-v4.1-flash-1017',
+      model: 'DeepSeek-V4.1-Flash-1017',
+      multiplier: undefined,
+    })
+    expect(official.lane?.id).toBe('deepseek-account')
+    expect(official.lane?.name).toBe('DeepSeek 账号')
+    expect(official.lane?.metered).toBe(false)
+  })
+
+  it('reads authoritative selection from DSH modelDirectories store and parses captions', () => {
+    const sel = readDirectorySelection({
+      getSnapshot: () => ({
+        current: { provider: 'raccoon', model: 'sn-deepseek-v4-1-flash-1017', reasoningEffort: 'level_3' },
+        groups: [
+          {
+            id: 'raccoon',
+            provider: { id: 'raccoon', name: 'Raccoon 商汤' },
+            models: [{ id: 'sn-deepseek-v4-1-flash-1017', name: 'DeepSeek-V4.1-Flash-1017 · x0.25' }],
+          },
+        ],
+      }),
+      subscribe: () => () => {},
+    })
+    expect(sel).toEqual({
+      provider: 'raccoon',
+      providerName: 'Raccoon 商汤',
+      modelId: 'sn-deepseek-v4-1-flash-1017',
+      model: 'DeepSeek-V4.1-Flash-1017',
+      multiplier: 0.25,
+    })
+    expect(parseModelDisplayCaption('Qwen4 · 限时免费')).toEqual({ model: 'Qwen4', multiplier: 0 })
+    expect(parseModelDisplayCaption('DeepSeek · x0.25→x0.12')).toEqual({ model: 'DeepSeek', multiplier: 0.12 })
+    expect(resolveAuthoritativeProviderId('xdpool-aggregate', 'openrouter/deepseek-r1')).toBe('openrouter')
+    expect(resolveAuthoritativeProviderId('xdpool', 'hy4-preview')).toBe('buddy')
+    expect(sameModel(modelKey('sn-deepseek-v4-1-flash-1017'), modelKey('DeepSeek-V4.1-Flash-1017'))).toBe(true)
+  })
+
+  it('marks primary pack account by array order and promotes target account via account.reorder', async () => {
+    expect(buildPromotedOrder(['a1', 'a2', 'a3'], 'a2')).toEqual(['a2', 'a1', 'a3'])
+    expect(buildPromotedOrder(['a1', 'a2'], 'missing')).toBeUndefined()
+
+    const marked = markPrimaryPackAccount([
+      { id: 'a0', disabled: true },
+      { id: 'a1', disabled: false },
+      { id: 'a2', disabled: false },
+    ])
+    expect(marked.map(a => [a.id, a.preferred])).toEqual([['a0', false], ['a1', true], ['a2', false]])
+
+    const summary = accountItemsFromPack(
+      [
+        { id: 'raccoon-1', nickname: 'Sofia', enabled: true },
+        { id: 'raccoon-2', nickname: 'Ryu', enabled: true },
+      ],
+      [
+        { accountId: 'raccoon-1', balance: { total: 8000 } },
+        { accountId: 'raccoon-2', balance: { total: 6681 } },
+      ],
+      true,
+    )
+    expect(summary.total).toBe(14681)
+    expect(summary.items.map(i => [i.id, i.preferred, i.total])).toEqual([
+      ['raccoon-1', true, 8000],
+      ['raccoon-2', false, 6681],
+    ])
+
+    // Verify promotePackAccount calls account.list then account.reorder with exact permutation
+    const calls: { method: string; payload: Record<string, unknown> }[] = []
+    installPackRpc({
+      get: (name: string) => name === 'connection' ? {
+        rpc: {
+          call: async (_target: string, _svc: string, args: { method: string; payload: Record<string, unknown> }) => {
+            calls.push(args)
+            if (args.method === 'account.list') {
+              return {
+                ok: true,
+                value: {
+                  accounts: [
+                    { id: 'raccoon-9b4d7913', provider: 'raccoon', nickname: 'RaccoonSofia (1696)', enabled: true },
+                    { id: 'raccoon-7dca5d84', provider: 'raccoon', nickname: 'Ryu (1696)', enabled: true },
+                  ],
+                },
+              }
+            }
+            if (args.method === 'account.reorder') {
+              return { ok: true, value: undefined }
+            }
+            return { ok: false, error: { message: 'unexpected' } }
+          },
+        },
+      } : undefined,
+    })
+    const res = await promotePackAccount('raccoon', 'raccoon-7dca5d84')
+    expect(res.ok).toBe(true)
+    expect(res.accounts?.map(a => a.id)).toEqual(['raccoon-7dca5d84', 'raccoon-9b4d7913'])
+    expect(calls).toEqual([
+      { method: 'account.list', payload: { provider: 'raccoon' } },
+      { method: 'account.reorder', payload: { provider: 'raccoon', orderedIds: ['raccoon-7dca5d84', 'raccoon-9b4d7913'] } },
+    ])
+    installPackRpc(undefined)
   })
 })

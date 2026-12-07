@@ -159,6 +159,60 @@ console.log('\nC. createAutoCheckin.runNow')
 
   check('原 runIfDue 仍然导出', typeof b.inst.runIfDue === 'function')
   check('state() 仍可用', typeof b.inst.state().running === 'boolean')
+
+  // 跨日周期巡检：启动当天已签过 → 跨过 UTC+8 零点后定时器自动触发次日签到，stop() 正确取消。
+  let clockMs = Date.parse('2026-12-07T23:55:00+08:00')
+  let intervalTick = null
+  let intervalCancelled = false
+  let eDoc = { lastDate: '2026-12-07', lastResult: '', lastAt: 0, channels: [], dismissedRunAt: 0, enabled: true }
+  const eClaims = []
+  const eInst = factory({
+    store: { load: () => eDoc, save: async (next) => { eDoc = next } },
+    listProviderIds: async () => ['loomy', 'trae'],
+    claim: async (provider) => {
+      eClaims.push(provider)
+      return {
+        ok: true,
+        value: { summary: { claimed: 1, totalCredit: 50, alreadyClaimed: 0, inactive: 0, failed: 0, coversToday: 1, totalByUnit: { credit: 50, token: 0 } } },
+      }
+    },
+    now: () => clockMs,
+    delayMs: 0,
+    intervalMs: 1800_000,
+    scheduleInterval: (fn) => {
+      intervalTick = fn
+      return { cancel: () => { intervalCancelled = true } }
+    },
+    warn: () => {},
+  })
+  eInst.start()
+  await new Promise(r => setTimeout(r, 10))
+  check('跨日巡检：启动当天已签 → 启动不重复跑', eClaims.length === 0, `claims=${eClaims.length}`)
+  check('跨日巡检：start() 注册了周期定时器', typeof intervalTick === 'function')
+  // 推进时钟跨过 UTC+8 午夜进入 2026-12-08
+  clockMs = Date.parse('2026-12-08T00:05:00+08:00')
+  intervalTick()
+  await new Promise(r => setTimeout(r, 20))
+  check('跨日巡检：跨过零点后周期触发次日签到', eClaims.join(',') === 'loomy,trae', eClaims.join(','))
+  check('跨日巡检：次日 lastDate 更新为 2026-12-08', eDoc.lastDate === '2026-12-08', eDoc.lastDate)
+  eInst.stop()
+  check('跨日巡检：stop() 清理周期定时器', intervalCancelled === true)
+
+  // 未达标轮次（coversToday === 0）刷新 channels/lastResult 但不锁死 lastDate
+  let fDoc = { lastDate: '2026-12-07', lastResult: '旧结果', lastAt: 1, channels: [], dismissedRunAt: 0, enabled: true }
+  const fInst = factory({
+    store: { load: () => fDoc, save: async (next) => { fDoc = next } },
+    listProviderIds: async () => ['qoder'],
+    claim: async () => ({
+      ok: true,
+      value: { summary: { claimed: 0, totalCredit: 0, alreadyClaimed: 0, inactive: 1, failed: 0, coversToday: 0, totalByUnit: { credit: 0, token: 0 } } },
+    }),
+    now: () => Date.parse('2026-12-08T00:10:00+08:00'),
+    warn: () => {},
+  })
+  await fInst.runNow()
+  check('未达标轮次：保留旧 lastDate 以便自动重试', fDoc.lastDate === '2026-12-07', fDoc.lastDate)
+  check('未达标轮次：刷新 channels 展示最新状态', fDoc.channels.length === 1 && fDoc.channels[0].provider === 'qoder', JSON.stringify(fDoc.channels))
 }
 
 // ---------------------------------------------------------------------------

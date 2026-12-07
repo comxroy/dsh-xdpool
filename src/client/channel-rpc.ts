@@ -13,9 +13,10 @@
  *
  * @module dsh-xdpool/client/channel-rpc
  */
-import { CHANNEL_PACK_RPC_PATH, POOL_CHANNEL_MODELS_PATH, POOL_CHANNELS_PATH } from '../status-paths.ts'
+import { POOL_CHANNEL_MODELS_PATH, POOL_CHANNELS_PATH, CHANNEL_PACK_RPC_PATH } from '../status-paths.ts'
 import type { PoolWebChannel, PoolWebChannelModel } from '../status-paths.ts'
 import { freeBadgeKind } from '../badges.ts'
+import { buildPromotedOrder } from './quota-indicator.ts'
 import type {
   ChannelAccount,
   ChannelAccountCreated,
@@ -936,4 +937,70 @@ export async function setChannelModelContextBudget(
       contextBudget: typeof applied === 'number' && Number.isFinite(applied) && applied > 0 ? applied : undefined,
     },
   }
+}
+
+/**
+ * Extract pack account ids that currently have an active model rate-limit
+ * cooldown (`modelRateLimits[model] > now`) from an `account.list` envelope.
+ */
+export function accountCoolingIdsFrom(
+  envelope: ChannelRpcEnvelope,
+  now: number = Date.now(),
+): ReadonlySet<string> {
+  const out = new Set<string>()
+  if (!envelope.ok) return out
+  const value = envelope.value
+  if (value === null || typeof value !== 'object') return out
+  const accounts = (value as { accounts?: unknown }).accounts
+  if (!Array.isArray(accounts)) return out
+  for (const entry of accounts) {
+    const id = channelIdOf(entry)
+    if (id === undefined) continue
+    const limits = (entry as { modelRateLimits?: unknown }).modelRateLimits
+    if (limits === null || typeof limits !== 'object' || Array.isArray(limits)) continue
+    for (const resetAt of Object.values(limits as Record<string, unknown>)) {
+      if (typeof resetAt === 'number' && Number.isFinite(resetAt) && resetAt > now) {
+        out.add(id)
+        break
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Promote `accountId` to the #1 slot for a Channel Pack provider via `account.reorder`.
+ *
+ * Channel Pack's `AccountPool.getAvailableAccount` selects accounts strictly in
+ * array order — unlike WorkBuddy's `POOL_ACCOUNT_PREFER_PATH`, which only knows
+ * about `WorkBuddyAccountPool` and rejects pack account ids with HTTP 400.
+ * Reading `account.list` first ensures `orderedIds` is an exact permutation of
+ * the provider's live account set (as `reorderAccounts` requires).
+ */
+export async function promotePackAccount(
+  provider: string,
+  accountId: string,
+): Promise<{
+  readonly ok: boolean
+  readonly accounts?: readonly ChannelAccount[]
+  readonly error?: string
+}> {
+  const listEnv = await callPack('account.list', { provider })
+  if (!listEnv.ok) {
+    return { ok: false, error: listEnv.error?.message ?? '无法读取账号列表' }
+  }
+  const accounts = accountsFrom(listEnv)
+  const orderedIds = buildPromotedOrder(accounts.map(row => row.id), accountId)
+  if (orderedIds === undefined) {
+    return { ok: false, error: '未找到目标账号，请刷新后重试' }
+  }
+  const reorderEnv = await callPack('account.reorder', { provider, orderedIds })
+  if (!reorderEnv.ok) {
+    return { ok: false, error: reorderEnv.error?.message ?? '切换账号失败' }
+  }
+  const byId = new Map(accounts.map(row => [row.id, row] as const))
+  const reordered = orderedIds
+    .map(id => byId.get(id))
+    .filter((row): row is ChannelAccount => row !== undefined)
+  return { ok: true, accounts: reordered }
 }

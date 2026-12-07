@@ -37,7 +37,7 @@ describe('定制版的一键更新守卫', () => {
     expect(panel).toContain('tools/patch-pack-*.mjs')
   })
 
-  it('守护注释指向的文档真的在仓库里，且六个补丁标记齐全', () => {
+  it('守护注释指向的文档真的在仓库里，且七个补丁标记齐全', () => {
     const doc = readFileSync(new URL('../CUSTOMIZATIONS.md', import.meta.url), 'utf8')
     expect(doc).toContain('upstream')
     for (const marker of [
@@ -46,16 +46,22 @@ describe('定制版的一键更新守卫', () => {
       'CODEARTS_EFFORT_LABELS',
       'CATALOG_REFRESH_RPC',
       'AUTO_CHECKIN_RUN_NOW',
+      'AUTO_CHECKIN_DAILY_TIMER',
       'CATALOG_TTL_EMPTY_ENV',
     ]) {
       expect(doc).toContain(marker)
     }
   })
 
-  it('ChannelPoolSection 保留模型目录刷新 RPC、pack 强制签到与今日签到状态接线', () => {
+  it('ChannelPoolSection 与 CreditDot 保留模型目录刷新 RPC、pack 强制签到、pack 账号切换与宿主 modelDirectories 接线', () => {
     const section = readFileSync(new URL('../src/client/ChannelPoolSection.tsx', import.meta.url), 'utf8')
+    const dot = readFileSync(new URL('../src/client/CreditDot.tsx', import.meta.url), 'utf8')
     expect(section).toContain("callPack('model.refreshCatalog'")
     expect(section).toContain("callPack('usage.autoCheckin', { force: true })")
     expect(section).toContain('statuses: laneRegionOf(provider) !== undefined ? laneCheckin : statuses')
+    expect(section).toContain('promotePackAccount(')
+    expect(dot).toContain('promotePackAccount(')
+    expect(dot).toContain('getModelDirectories')
+    expect(dot).toContain('data-provider-id')
   })
 })

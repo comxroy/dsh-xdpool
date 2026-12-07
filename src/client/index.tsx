@@ -261,12 +261,24 @@ export function apply(ctx: WorkBuddyClientContext): void {
         name: string
         id: string
         order: number
-        inject: () => { t?: PoolCardInjected['t'] }
+        inject: () => {
+          t?: PoolCardInjected['t']
+          getModelDirectories?: () => unknown
+        }
       } => ({
         name: slotName,
         id: 'xdpool-credit-dot',
         order: 20,
-        inject: (): { t?: PoolCardInjected['t'] } => (t === undefined ? {} : { t }),
+        inject: (): {
+          t?: PoolCardInjected['t']
+          getModelDirectories?: () => unknown
+        } => ({
+          ...(t === undefined ? {} : { t }),
+          // Soft-probe DSH's `modelDirectories` service on demand so CreditDot knows
+          // the exact `(provider, model)` selected for the current session without
+          // hard-requiring the service in `inject` (keeps 0.1.5 hosts working).
+          getModelDirectories: () => softGet('modelDirectories'),
+        }),
       })
       let disposeDot: (() => void) | undefined
       const syncQuotaIndicator = (slotName: string): void => {

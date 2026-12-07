@@ -51,6 +51,7 @@ import {
   modelsFrom,
   packageFigures,
   pollFrom,
+  promotePackAccount,
   providerStatusesFrom,
   setChannelModelContextBudget,
   sortChannelModels,
@@ -1813,10 +1814,24 @@ export function ChannelPoolSection({ t, active, onAddAccount, autoClaim, autoCla
         const laneCheckin: readonly ChannelCreditStatus[] = laneRegionOf(provider) !== undefined && accounts.ok === true
           ? (accounts.value as { checkin?: readonly ChannelCreditStatus[] }).checkin ?? []
           : []
+        const dedupedAccounts = dedupeAccounts(accountsFrom(accounts))
+        const isPackProvider = laneRegionOf(provider) === undefined
+          && provider !== 'doubao'
+          && provider !== 'marvis'
+          && OWN_SESSION_ROUTES[provider] === undefined
+        const primaryPackId = isPackProvider
+          ? dedupedAccounts.find(account => account.enabled !== false)?.id
+          : undefined
+        const resolvedAccounts: readonly ChannelAccount[] = isPackProvider
+          ? dedupedAccounts.map(account => ({
+              ...account,
+              preferred: primaryPackId !== undefined && account.id === primaryPackId,
+            }))
+          : dedupedAccounts
         return [
           provider,
           {
-            accounts: dedupeAccounts(accountsFrom(accounts)),
+            accounts: resolvedAccounts,
             // Sorted at read time so the order survives every re-load: the pack
             // returns each vendor's own chronology, which is not the order a
             // reader answers "which one do I pick?" in.
@@ -2512,13 +2527,28 @@ export function ChannelPoolSection({ t, active, onAddAccount, autoClaim, autoCla
   /**
    * 把某个账号设为首选。
    *
-   * 首选是整个账号池的属性，不是某个渠道的 ——
-   * 设了之后，下一次请求优先用它。
-   * 后端已经有这个路由，只是界面一直没接上。
+   * - WorkBuddy 账号池（buddy / workbuddy）：走 `POOL_ACCOUNT_PREFER_PATH` 写首选 id；
+   * - Channel Pack 登录渠道（Raccoon / Loomy / TRAE / CodeArts / LobsterAI / Qoder 等）：
+   *   `AccountPool.getAvailableAccount` 按数组顺序选号，调用 `account.reorder` 把所选账号置顶。
    */
   const preferAccount = async (provider: string, accountId: string): Promise<void> => {
     markBusy(provider, true)
     try {
+      const isPackProvider = laneRegionOf(provider) === undefined
+        && provider !== 'doubao'
+        && provider !== 'marvis'
+        && OWN_SESSION_ROUTES[provider] === undefined
+      if (isPackProvider) {
+        const result = await promotePackAccount(provider, accountId)
+        if (!result.ok) {
+          setNotice(result.error ?? t?.('channelpool.preferFailed') ?? '没能设为首选')
+          return
+        }
+        setNotice(t?.('channelpool.preferDone') ?? '已设为首选')
+        invalidatePoolSnapshot()
+        await load()
+        return
+      }
       const res = await fetch(POOL_ACCOUNT_PREFER_PATH, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },

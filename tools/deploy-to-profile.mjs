@@ -53,6 +53,7 @@ const MARKERS = [
   '[xdpool-local] CODEARTS_EFFORT_LABELS',
   '[xdpool-local] CATALOG_REFRESH_RPC',
   '[xdpool-local] AUTO_CHECKIN_RUN_NOW',
+  '[xdpool-local] AUTO_CHECKIN_DAILY_TIMER',
   '[xdpool-local] CATALOG_TTL_EMPTY_ENV',
 ]
 
@@ -207,7 +208,7 @@ function main() {
   if (stillAbsent.length > 0) {
     throw new Error(`复制后校验失败，pack.js 里仍缺：${stillAbsent.join('、')}`)
   }
-  console.log('\n校验：安装后的 pack.js 带全部 6 项定制补丁标记，且已断开 pnpm store 硬链接。')
+  console.log(`\n校验：安装后的 pack.js 带全部 ${String(MARKERS.length)} 项定制补丁标记，且已断开 pnpm store 硬链接。`)
   console.log('\n还差最后一步 ——')
   console.log('  · 后端（index.js / pack.js）：重启 DSH 才生效，进程里的模块换不掉。')
   console.log('  · 前端（client.js）：在界面按刷新即可，不用重启。')

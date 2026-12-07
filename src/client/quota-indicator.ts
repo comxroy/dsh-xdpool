@@ -113,8 +113,8 @@ export function normalizeProviderId(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed === '') return ''
   const lower = trimmed.toLowerCase()
-  if (lower === 'xdpool' || lower === 'workbuddy-xdpool') return 'buddy'
-  if (lower === 'xdpool-global' || lower === 'workbuddy-xdpool-global') return 'workbuddy'
+  if (lower === 'xdpool' || lower === 'workbuddy-xdpool' || lower === 'workbuddy-cn') return 'buddy'
+  if (lower === 'xdpool-global' || lower === 'workbuddy-xdpool-global' || lower === 'workbuddy-global') return 'workbuddy'
   if (lower === 'xdpool-free' || lower === 'workbuddy-xdpool-free') return 'free'
   if (lower === 'xdpool-aggregate' || lower === 'workbuddy-xdpool-aggregate') return 'aggregate'
   if (lower.startsWith('xdpool-')) return lower.slice('xdpool-'.length)
@@ -122,6 +122,85 @@ export function normalizeProviderId(raw: string): string {
   if (lower.startsWith('channel-pack:')) return lower.slice('channel-pack:'.length)
   if (lower.startsWith('channel-pack/')) return lower.slice('channel-pack/'.length)
   return lower
+}
+
+/**
+ * Resolve an authoritative host `(provider, modelId)` pair into a channel lane id.
+ *
+ * When the host reports `xdpool-aggregate` and a composite `vendor/model` id,
+ * narrow to `vendor` so aggregate models identify their true upstream vendor
+ * instead of collapsing into a generic bucket.
+ */
+export function resolveAuthoritativeProviderId(
+  provider: string | undefined,
+  modelId?: string | undefined,
+): string | undefined {
+  if (provider === undefined) return undefined
+  const normalized = normalizeProviderId(provider)
+  if (normalized === '') return undefined
+  if (normalized === 'aggregate' && typeof modelId === 'string' && modelId.includes('/')) {
+    const prefix = normalizeProviderId(modelId.split('/')[0] ?? '')
+    if (prefix !== '') return prefix
+  }
+  return normalized
+}
+
+/**
+ * Parse a model label such as `DeepSeek-V4.1-Flash-1017 · x0.25`,
+ * `DeepSeek · x0.25→x0.12`, or `Qwen · 限时免费` into its display name and
+ * effective numeric multiplier.
+ */
+export function parseModelDisplayCaption(raw: string): { model: string; multiplier: number | undefined } {
+  const trimmed = raw.trim()
+  if (trimmed === '') return { model: '', multiplier: undefined }
+  const model = trimmed.split(/[·・]/u)[0]?.trim() ?? ''
+  const free = /[·・]\s*(?:限时)?免费/u.test(trimmed)
+  if (free) return { model: model || trimmed, multiplier: 0 }
+  const rateMatch = /[·・]\s*x\s*[\d.]+(?:\s*→\s*x?\s*[\d.]+)?/iu.exec(trimmed)?.[0]
+  if (rateMatch !== undefined) {
+    const tail = rateMatch.split('→').pop() ?? rateMatch
+    const num = /[\d.]+/u.exec(tail)?.[0]
+    const parsed = num === undefined ? Number.NaN : Number(num)
+    if (Number.isFinite(parsed)) return { model: model || trimmed, multiplier: parsed }
+  }
+  return { model: model || trimmed, multiplier: undefined }
+}
+
+/**
+ * Build the `orderedIds` payload that promotes `targetId` to position 0
+ * (the primary account in Channel Pack's `AccountPool.getAvailableAccount`).
+ *
+ * Returns `undefined` if `targetId` is missing from `currentIds`, so callers
+ * never send a mismatched set that `reorderAccounts` would reject.
+ */
+export function buildPromotedOrder(
+  currentIds: readonly string[],
+  targetId: string,
+): string[] | undefined {
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const id of currentIds) {
+    if (id === '' || seen.has(id)) continue
+    seen.add(id)
+    unique.push(id)
+  }
+  if (targetId === '' || !seen.has(targetId)) return undefined
+  return [targetId, ...unique.filter(id => id !== targetId)]
+}
+
+/**
+ * For Channel Pack lanes, array order IS priority: the first enabled account
+ * handles requests until it rate-limits or cools down. Mark that account as
+ * `preferred: true` so the UI shows which account is currently active.
+ */
+export function markPrimaryPackAccount<
+  T extends { readonly id: string; readonly preferred?: boolean | undefined; readonly disabled?: boolean | undefined },
+>(items: readonly T[]): (T & { preferred: boolean })[] {
+  const primaryId = items.find(item => item.disabled !== true)?.id
+  return items.map(item => ({
+    ...item,
+    preferred: primaryId !== undefined && item.id === primaryId,
+  }))
 }
 
 /** Expiring vs permanent/long-term breakdown for one account or a whole channel. */

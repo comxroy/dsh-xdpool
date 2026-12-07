@@ -86,6 +86,36 @@ LobsterAI 账号被服务端临时限制时，界面现在会直说：
     - pack 不可用（被兄弟插件持有 / 尚未挂载）时退回原来的 WorkBuddy 调度器，行为与改动前一致。
   - 修复上游 `3.0.9` 合并残留瑕疵：`perProvider` 返回值原把 `statuses` 写成 `laneCheckin` 导致 `credits.status` 结果被丢弃，且合并缓存时 `previous?.statuses`（空数组 `[]`）会覆盖新结果；现改为 `statuses: laneRegionOf(provider) !== undefined ? laneCheckin : statuses` 及非空优先合并。
 
+- `tools/patch-pack-checkin-daily-timer.mjs`（标记 `[xdpool-local] AUTO_CHECKIN_DAILY_TIMER`）：
+  - 原 `createAutoCheckin.start()` 仅注册了一次启动后 30 秒的 `setTimeout`，DSH 桌面端常驻跨过 UTC+8 午夜后次日永不再自动签到；现补充每 30 分钟一次的轻量巡检定时器（`.unref?.()`、`stop()` 清理），跨日自动触发 `runIfDue()`；
+  - 当一轮 `coversToday === 0`（如全部渠道未开启或失败）时，保留原 `lastDate` 以便重试，同时仍写回最新 `channels` / `lastResult` / `lastAt`，避免手动「立即执行」后仍显示昨天的旧状态。
+
+---
+
+## 二点五、会话页「XD Pool 额度摘要」渠道错乱与多账号不可见 / 无法切换
+
+### 症状
+
+1. 多家供应商提供同名模型（如商汤 Raccoon 与讯飞 Loomy 均提供 `DeepSeek-V4.1-Flash-1017`）时，在会话页点开「XD Pool 额度摘要」：选 Raccoon 显示 Loomy 的额度，选 Loomy 显示其他供应商的额度，卡片提示「依据：模型目录（多家都有，按倍率和余额推断）」。
+2. Raccoon 配置了 2 个账号时，弹窗内「本渠道账号 (2)」下方卡片被挤压折叠不可见；且无论在弹窗还是账号池页点击切换/设为首选都无效，请求始终只打第一个账号。
+
+### 根因
+
+1. **未读取宿主权威 `provider`**：`CreditDot.tsx` 未订阅 DSH 宿主的 `modelDirectories` 服务，DOM 嗅探也只读了 `[data-model-id]` 而忽略了同一 `<span>` 上的 `[data-provider-id]`（且未限定在当前输入框内，可能命中下拉菜单 Portal）；`MutationObserver` 也未监听 `data-provider-id`，导致永远落入历史用量/模型目录盲猜。此外 Raccoon 的模型 id 带 `sn-` 前缀（`sn-deepseek-v4-1-flash-1017`），与显示名 `DeepSeek-V4.1-Flash-1017` 的 `modelKey` 不匹配，进一步被 Loomy 的 `deepseek-v4.1-flash-1017` 劫持。
+2. **Flex 布局折叠**：`.dsm-xdpool-dotpanel` 为 `display:flex; flex-direction:column; max-height:490px; overflow-y:auto`，子项里只有 `.dsm-xdpool-dotaccts` 设了 `min-height:0`（且 `flex-shrink:1`），内容超出 490px 时整个账号列表容器被压缩到 ~20px。
+3. **pack 渠道调错了 WorkBuddy 路由**：`CreditDot.switchChannelAccount` 与 `ChannelPoolSection.preferAccount` 对非 WorkBuddy 渠道一律 POST `POOL_ACCOUNT_PREFER_PATH`（仅校验 `WorkBuddyAccountPool`，对所有 channel-pack 账号直接返回 HTTP 400）；而 `vendor/channel-pack/pack.js` 的 `AccountPool.getAvailableAccount()` 按数组顺序取第一个可用账号，真正生效的接口是 `account.reorder`。
+
+### 改法
+
+- `src/client/index.tsx` + `src/client/CreditDot.tsx` + `src/client/quota-indicator.ts`：
+  - 通过 `softGet('modelDirectories')` 软接入宿主 `modelDirectories.directoryFor(sessionId).store`，实时订阅当前会话权威 `(provider, model)`；回退到严格限定在当前 `[data-composer-seat]` 内触发按钮上的 `[data-provider-id][data-model-id]`；`MutationObserver` 同步监听 `data-provider-id` 与完整选择键。
+  - `pickLane()` 拿到宿主权威 `provider` 后无条件绑定该渠道（冷启动无本地快照时从 `REGISTERED_CHANNELS` 补齐元数据并实时拉取 pack 的 `account.list` + `credits.balances`），外部供应商（如 `deepseek-account`）也不再被误归为 Loomy / Raccoon；`sameModel()` 兼容 `sn-` / `person-` 厂商前缀以准确列出「同一模型的其他渠道」。
+- `src/client/credit-dot-css.ts`：
+  - `.dsm-xdpool-dotpanel > *` 设置 `flex-shrink: 0`，`.dsm-xdpool-dotaccts` 改为 `flex: none`（去掉 `min-height: 0` 折叠），面板最大高度提升至 `min(600px, calc(100vh - 72px))`，并在账号数/渠道变化时重新测量定位，确保多账号卡片完整可见、流畅滚动。
+- `src/client/channel-rpc.ts` + `src/client/CreditDot.tsx` + `src/client/ChannelPoolSection.tsx`：
+  - 新增 `promotePackAccount(provider, accountId)`（先读 `account.list` 取准确排列，再调 `account.reorder` 将目标账号置顶）；
+  - `CreditDot` 实时拉取 pack 的 `account.list`（含顺序与冷却态）和 `credits.balances`，自动标记首位启用账号为「首选」，点击另一账号「切换」立刻调 `account.reorder` 生效并同步本地快照；账号池页 `ChannelPoolSection` 的「设为首选」同步接入 `promotePackAccount`。
+
 ---
 
 ## 三、思考等级：Raccoon 补到官方六档，CodeArts 只能两态
@@ -188,7 +218,7 @@ raccoonThinkingLevels = ['off', 'level_1', 'level_2', 'level_3', 'level_4', 'lev
 
 ### 补丁标记
 
-六个补丁各自在 `vendor/channel-pack/pack.js` 里留一个标记。部署脚本会先检查这六个标记
+七个补丁各自在 `vendor/channel-pack/pack.js` 里留一个标记。部署脚本会先检查这七个标记
 全在，缺任何一个就拒绝安装（否则等于把上游原版装回去，界面上看不出来）：
 
 | 标记 | 补丁脚本 | 做什么 |
@@ -198,6 +228,7 @@ raccoonThinkingLevels = ['off', 'level_1', 'level_2', 'level_3', 'level_4', 'lev
 | `[xdpool-local] CODEARTS_EFFORT_LABELS` | `patch-pack-codearts-effort-labels.mjs` | CodeArts 两档的语义化标签 |
 | `[xdpool-local] CATALOG_REFRESH_RPC` | `patch-pack-catalog-refresh.mjs` | `model.refreshCatalog` RPC + 失败原因 |
 | `[xdpool-local] AUTO_CHECKIN_RUN_NOW` | `patch-pack-checkin-run-now.mjs` | `runNow()` + `force` 分支 |
+| `[xdpool-local] AUTO_CHECKIN_DAILY_TIMER` | `patch-pack-checkin-daily-timer.mjs` | 跨日周期巡检定时器 + 未达标轮次状态刷新 |
 | `[xdpool-local] CATALOG_TTL_EMPTY_ENV` | `patch-pack-catalog-ttl.mjs` | 空环境变量不再让 TTL 变 0 |
 
 ### 五步命令
@@ -210,15 +241,16 @@ node tools/patch-pack-codearts-effort-labels.mjs
 node tools/patch-pack-catalog-ttl.mjs
 node tools/patch-pack-catalog-refresh.mjs
 node tools/patch-pack-checkin-run-now.mjs
+node tools/patch-pack-checkin-daily-timer.mjs
 
-# 2. 自检（81 项，覆盖上面每个补丁的行为）
+# 2. 自检（88 项，覆盖上面每个补丁的行为）
 node tools/smoke-pack-patches.mjs
 
 # 3. 构建（仓库路径不能含中文，否则 rolldown-plugin-dts 写临时目录失败）
 $env:TEMP="D:\xdpool-fork\.tmpbuild"; $env:TMP="D:\xdpool-fork\.tmpbuild"
 node node_modules\tsdown\dist\run.mjs
 
-# 4. 部署到当前 profile（先断言六个补丁标记都在，断开硬链接后同步 file: 本地目录与 node_modules）
+# 4. 部署到当前 profile（先断言七个补丁标记都在，断开硬链接后同步 file: 本地目录与 node_modules）
 node tools/deploy-to-profile.mjs
 
 # 5. 重启 DSH（后端 pack 补丁要重启才生效；前端 bundle 刷新页面即可）
