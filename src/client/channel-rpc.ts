@@ -338,6 +338,11 @@ function modelFrom(value: unknown): ChannelModel | undefined {
     : undefined
   const dead = (value as { dead?: unknown }).dead
   const reasoning = (value as { reasoning?: unknown }).reasoning
+  const isFreeByBadge = freeBadgeKind({
+    id,
+    ...(parsedMultiplier === undefined ? {} : { multiplier: parsedMultiplier }),
+    ...(parsedTags === undefined ? {} : { tags: parsedTags }),
+  }) !== undefined
   return {
     id,
     // A nameless model still has to be clickable, and the id is what the host
@@ -347,11 +352,7 @@ function modelFrom(value: unknown): ChannelModel | undefined {
     // The upstream's own free claim (Cline's `isFree`, a zero multiplier, a
     // `badge:限时免费` tag, an `-free` id) outranks the name sniff below, but a
     // name-only claim still counts — the vendor wrote the price into the name.
-    ...isFree === true || freeBadgeKind({
-      id,
-      ...(parsedMultiplier === undefined ? {} : { multiplier: parsedMultiplier }),
-      ...(parsedTags === undefined ? {} : { tags: parsedTags }),
-    }) !== undefined ? { isFree: true } : {},
+    ...isFree === true || isFreeByBadge ? { isFree: true } : {},
     ...parsedMultiplier !== undefined ? { multiplier: parsedMultiplier } : {},
     ...parsedTags !== undefined ? { tags: parsedTags } : {},
     ...dead === true ? { dead: true } : {},

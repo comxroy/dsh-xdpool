@@ -5361,6 +5361,17 @@ export interface Config {
    * upstream. One explicit flag says exactly what the user pressed.
    */
   doubaoHideAllModels?: boolean;
+  /**
+   * Magpie-enhanced mode. When true the plugin deliberately skips the local
+   * Node lane (account pool, shims, local providers, local scheduler) and
+   * serves models only through Magpie's Gateway. The token is not stored in
+   * DSH settings; it lives in `<DSH_HOME>/.xdpool/magpie-pairing.json`.
+   */
+  magpieMode?: boolean;
+  /** The XDPool Bridge control URL; defaults to http://127.0.0.1:3477. */
+  magpieControlUrl?: string;
+  /** Reuse an existing `magpie` provider instead of registering a duplicate. */
+  magpieProviderMode?: 'auto' | 'own' | 'reuse';
 }
 /** One region's saved model selection. */
 export interface ModelSelectionConfig {

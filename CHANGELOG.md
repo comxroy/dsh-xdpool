@@ -1,8 +1,9 @@
 # Changelog
 本项目的所有重要变更都会记录在此文件。
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
-## 定制版（基于 3.2.0）— 合入上游 3.0.8 / 3.0.9 / 3.1.10 / 3.2.0 并保留全部定制
+## 定制版（基于 3.3.1）— 合入上游 3.0.8 / 3.0.9 / 3.1.10 / 3.2.0 / 3.3.x 并保留全部定制
 
+- **合入上游 `v3.3.0` / `v3.3.1`（`main` `783cc7b`）**：Magpie 模式与统一额度中心（`src/backend/*`、`QuotaCenter`、按单位隔离积分）、release-please 标签与 CHANGELOG 修复；版本号 3.3.1。
 - **合入上游 `v3.2.0`（`main` `c5aa5b3`）**：版本号、CHANGELOG 与 release-please 清单更新到 3.2.0；该版本无代码变更（功能代码已在上一轮合并 `e891692` 时吸收）。
 - **合入上游 `v3.1.10`（`main` `e891692`）**：渠道页「一键全部领取」、原生额度指示器与设置开关、按账号积分明细；CI/release-please 调整与版本号 3.1.10。
 - **合入上游 `v3.0.8` 与 `v3.0.9`（`main` `94b324c`）**：
@@ -10,12 +11,27 @@
   - 会话归属追踪（`sendSessionAffinityHeaders` + `session-route` + `CreditDot` 会话与账号展示）；
   - 豆包 / Marvis / 超级麦吉（Magicrew）登录修复、CodeArts 保留 `-NNNN` build tag 与网关 `context_window` / 图片多模态、`Loomy`/`Raccoon` 兼容 OpenAI 工具定义、MiniMax `tool-call-delta` 补 `name`；
   - 账号表并发/恢复、WorkBuddy 按任务自动化面板、分包积分显示口径修正、README 横幅与透明圆角 XD 图标。
-- **完整保留 5 项 `[xdpool-local]` pack 补丁与前端定制**：
+- **完整保留 7 项 `[xdpool-local]` pack 补丁与前端定制**：
   - 重放 `Raccoon` 六档逐模型思考、`CodeArts` 两态语义标签、`CATALOG_TTL_EMPTY_ENV`、`model.refreshCatalog` + LobsterAI 错误透传、`usage.autoCheckin { force: true }`；
+  - 后续补丁：`AUTO_CHECKIN_DAILY_TIMER`（跨午夜自动签到巡检）、Raccoon 官方 v1.2.9 协议头/节流/429 退避/多号切换（`tools/patch-pack-raccoon-hardening.mjs`）；
   - `ChannelPoolSection.tsx` 清晰分流：WorkBuddy 两条 lane（`isRegionLane`）保留按任务运行面板与「立即执行全部任务」，其它 pack 渠道保留全局 `usage.autoCheckin` 开关、「上一轮」摘要与强制执行「立即执行」；
   - 顺手修复上游 `3.0.9` 在 `ChannelPoolSection.tsx` 中 `statuses: laneCheckin` 丢弃 `credits.status` 查询结果的合并瑕疵（改为 `statuses: laneRegionOf(provider) !== undefined ? laneCheckin : statuses`，且非空新结果不被旧空快照盖掉）；
   - 顺手修复上游 `3.0.9` 在 `ChannelPoolSection.tsx` 中 `visibleBuckets` 未声明导致的运行时崩溃及 `channel-rpc.ts` 在 `exactOptionalPropertyTypes` 下的严格类型检查错误；
   - `tools/deploy-to-profile.mjs` 一并同步 `package.json`，让 DSH 0.2.x 读取到正确的版本号与 `dsh.client.inject`。
+
+## [3.3.1](https://github.com/XDTrees/dsh-xdpool/compare/dsh-xdpool-v3.3.0...dsh-xdpool-v3.3.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* 兼容 release-please 的 CHANGELOG 标题格式 ([79ddc1f](https://github.com/XDTrees/dsh-xdpool/commit/79ddc1f48f1e572aa4d611f0e08a8da9ffc32d04))
+
+## [3.3.0](https://github.com/XDTrees/dsh-xdpool/compare/dsh-xdpool-v3.2.0...dsh-xdpool-v3.3.0) (2026-12-07)
+
+
+### Features
+
+* **magpie:** Magpie mode + unified quota center on 3.2.0, with per-unit credit isolation ([#265](https://github.com/XDTrees/dsh-xdpool/issues/265)) ([ab33172](https://github.com/XDTrees/dsh-xdpool/commit/ab33172639e236bb3d626fda6db852aaf75715ec))
 
 ## [3.2.0](https://github.com/XDTrees/dsh-xdpool/compare/dsh-xdpool-v3.1.10...dsh-xdpool-v3.2.0) (2026-12-06)
 
