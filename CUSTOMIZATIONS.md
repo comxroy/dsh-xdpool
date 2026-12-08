@@ -231,7 +231,23 @@ raccoonThinkingLevels = ['off', 'level_1', 'level_2', 'level_3', 'level_4', 'lev
 | `[xdpool-local] AUTO_CHECKIN_DAILY_TIMER` | `patch-pack-checkin-daily-timer.mjs` | 跨日周期巡检定时器 + 未达标轮次状态刷新 |
 | `[xdpool-local] CATALOG_TTL_EMPTY_ENV` | `patch-pack-catalog-ttl.mjs` | 空环境变量不再让 TTL 变 0 |
 
-### 五步命令
+### 一键更新（推荐）
+
+```powershell
+# 默认：从 origin/main 快进（适合已在 GitHub 上合并过上游客的场景）
+pwsh -File tools\update-from-upstream.ps1
+
+# 进阶：完全本地化，直接从 upstream/main 合并（冲突会停下并列出文件）
+pwsh -File tools\update-from-upstream.ps1 -MergeUpstream
+```
+
+脚本按顺序做：`git fetch` → 快进或合并 → 重放 7 个补丁 → 88 项冒烟 → 全量 vitest →
+构建 → 部署 → 版本与标记校验。**任何一步失败都会停下，不会把半成品装进 profile**；
+日志写在 `.update-logs/`，旧产物仍由部署脚本备份到 `C:\xdpool-backups`。
+
+`-SkipTests` 跳过全量 vitest（仍跑冒烟），`-NoDeploy` 只构建不部署。
+
+### 手动五步（脚本不可用时的退路）
 
 ```powershell
 # 1. 重放 pack 补丁（幂等）
